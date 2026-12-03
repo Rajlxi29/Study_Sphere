@@ -115,6 +115,8 @@ Create `.env` (or `Backend/.env`) for the AI Engine and Express Backend:
 ```env
 # AI Engine
 GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=gemini-3.6-flash           # Optional primary model
+GEMINI_FALLBACK_MODELS=gemini-2.5-flash,gemini-2.5-flash-lite  # Optional 503/429 fallbacks
 TAVILY_API_KEY=your_tavily_api_key     # Optional (returns empty articles if omitted)
 YOUTUBE_API_KEY=your_youtube_api_key   # Optional (returns fallback if omitted)
 FASTAPI_HOST=127.0.0.1

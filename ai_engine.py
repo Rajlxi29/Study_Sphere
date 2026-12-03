@@ -1,5 +1,6 @@
 import os
 import io
+import time
 import base64
 import hashlib
 import zipfile
@@ -24,13 +25,22 @@ load_dotenv(project_root / ".env")
 load_dotenv(project_root / "Backend" / ".env")
 
 # Initialize Clients safely (lazy fallback if API keys are missing)
+PRIMARY_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
+FALLBACK_GEMINI_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").split(",")
+    if m.strip()
+]
+_model_cache: dict[str, ChatGoogleGenerativeAI] = {}
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     model = ChatGoogleGenerativeAI(
-        model="gemini-3.6-flash",
+        model=PRIMARY_GEMINI_MODEL,
         api_key=GEMINI_API_KEY,
         temperature=0
     )
+    _model_cache[PRIMARY_GEMINI_MODEL] = model
 else:
     model = None
     print("[WARNING] GEMINI_API_KEY is not set. Roadmap and quiz generation will fail until configured.")
@@ -81,18 +91,81 @@ class MindMap(BaseModel):
     definition: str
     subtopics: List[Subtopic]
 
-def _get_model():
+def _get_model(model_name: str | None = None):
     global model
-    if model is None:
-        key = os.getenv("GEMINI_API_KEY")
-        if not key:
-            raise RuntimeError("GEMINI_API_KEY is not configured in environment variables.")
-        model = ChatGoogleGenerativeAI(
-            model="gemini-3.6-flash",
-            api_key=key,
-            temperature=0,
-        )
-    return model
+    target = model_name or PRIMARY_GEMINI_MODEL
+    if target in _model_cache:
+        return _model_cache[target]
+
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        raise RuntimeError("GEMINI_API_KEY is not configured in environment variables.")
+
+    instance = ChatGoogleGenerativeAI(
+        model=target,
+        api_key=key,
+        temperature=0,
+    )
+    _model_cache[target] = instance
+    if target == PRIMARY_GEMINI_MODEL and model is None:
+        model = instance
+    return instance
+
+
+def _is_transient_or_unavailable_model_error(err: Exception) -> tuple[bool, bool]:
+    """Return (is_transient_503_429, is_model_not_found)."""
+    msg = str(err).lower()
+    is_transient = any(
+        tok in msg
+        for tok in ("503", "unavailable", "high demand", "overloaded", "429", "resource_exhausted", "rate limit")
+    )
+    is_not_found = any(tok in msg for tok in ("404", "not_found", "not found", "is not supported"))
+    return is_transient, is_not_found
+
+
+def invoke_structured_with_retry(schema, messages, max_retries: int = 2):
+    """Invoke structured output LLM with exponential backoff on 503/429 and model fallbacks."""
+    candidates: list[str] = []
+    for name in [PRIMARY_GEMINI_MODEL, *FALLBACK_GEMINI_MODELS]:
+        if name and name not in candidates:
+            candidates.append(name)
+
+    last_error: Exception | None = None
+    for idx, model_name in enumerate(candidates):
+        llm = _get_model(model_name)
+        runner = llm.with_structured_output(schema)
+
+        for attempt in range(max_retries + 1):
+            try:
+                return runner.invoke(messages)
+            except Exception as exc:
+                last_error = exc
+                is_transient, is_not_found = _is_transient_or_unavailable_model_error(exc)
+
+                if is_not_found:
+                    print(f"[WARNING] Model '{model_name}' unavailable/not found, trying next fallback...")
+                    break
+
+                if is_transient and attempt < max_retries:
+                    delay = 1.0 * (2 ** attempt)
+                    print(
+                        f"[WARNING] Model '{model_name}' returned transient error (attempt {attempt + 1}/{max_retries + 1}): {exc}. Retrying in {delay:.1f}s..."
+                    )
+                    time.sleep(delay)
+                    continue
+
+                if is_transient and idx < len(candidates) - 1:
+                    print(
+                        f"[WARNING] Model '{model_name}' overloaded after retries. Falling back to '{candidates[idx + 1]}'..."
+                    )
+                    break
+
+                raise
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("No Gemini models configured.")
+
 
 struct_model = model.with_structured_output(MindMap) if model else None
 
@@ -255,8 +328,7 @@ def roadmapnode(state: SubjectState):
     humquery = HumanMessage(content=state["topic"])
     query = [sysquery, humquery]
 
-    runner = struct_model or _get_model().with_structured_output(MindMap)
-    response = runner.invoke(query)
+    response = invoke_structured_with_retry(MindMap, query)
     roadmap = response.model_dump()
     return {"roadmap": roadmap}
 
@@ -282,8 +354,7 @@ def quiznode(state: SubjectState):
     humquery = HumanMessage(content=state["topic"])
     query = [sysquery, humquery]
 
-    runner = quiz_struct_model or _get_model().with_structured_output(Quiz)
-    response = runner.invoke(query)
+    response = invoke_structured_with_retry(Quiz, query)
     quiz = response.model_dump()
     return {"quiz": quiz}
 
@@ -292,8 +363,7 @@ def flashcardnode(state: SubjectState):
     humquery = HumanMessage(content=state["topic"])
     query = [sysquery, humquery]
 
-    runner = flashcard_struct_model or _get_model().with_structured_output(FlashcardDeck)
-    response = runner.invoke(query)
+    response = invoke_structured_with_retry(FlashcardDeck, query)
     flashcards = response.model_dump()
     return {"flashcards": flashcards}
 
@@ -384,8 +454,7 @@ For each question:
 
     sysquery = SystemMessage(content=dynamic_prompt)
     humquery = HumanMessage(content=f"Subject: {topic}\nSubtopic to test: {subtopic_name}")
-    runner = focused_quiz_struct_model or _get_model().with_structured_output(FocusedQuiz)
-    response = runner.invoke([sysquery, humquery])
+    response = invoke_structured_with_retry(FocusedQuiz, [sysquery, humquery])
     return response.model_dump()
 
 

@@ -86,7 +86,16 @@ async function fetchRoadmapFromFastAPI(payload) {
 
     if (!response.ok) {
       const errText = await response.text();
-      throw new Error(`FastAPI error (${response.status}): ${errText}`);
+      let detail = errText;
+      try {
+        const parsed = JSON.parse(errText);
+        if (parsed?.detail) detail = parsed.detail;
+      } catch {
+        // Keep raw text
+      }
+      const err = new Error(detail || `FastAPI error (${response.status})`);
+      err.status = response.status;
+      throw err;
     }
 
     const data = await response.json();
@@ -211,7 +220,7 @@ export const generateRoadmap = async (req, res) => {
     });
   } catch (error) {
     console.error("generateRoadmap error:", error);
-    res.status(500).json({ message: error.message || "Failed to build roadmap." });
+    res.status(error.status || 500).json({ message: error.message || "Failed to build roadmap." });
   }
 };
 

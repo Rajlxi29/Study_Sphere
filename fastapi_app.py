@@ -8,7 +8,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from ai_engine import build_workflow, generate_focused_quiz, extract_syllabus_text
+from ai_engine import (
+    build_workflow,
+    generate_focused_quiz,
+    extract_syllabus_text,
+    _is_transient_or_unavailable_model_error,
+)
 
 project_root = Path(__file__).resolve().parent
 
@@ -154,8 +159,16 @@ def generate_roadmap_and_quiz(req: GenerateRequest):
             
         return result
 
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"[ERROR] Generation error: {e}")
+        is_transient, _ = _is_transient_or_unavailable_model_error(e)
+        if is_transient:
+            raise HTTPException(
+                status_code=503,
+                detail="Gemini AI service is temporarily experiencing high demand. Please retry in a few seconds.",
+            )
         raise HTTPException(
             status_code=500, detail=f"Model execution error: {str(e)}"
         )
@@ -193,8 +206,16 @@ def generate_subtopic_quiz(req: QuizRequest):
         except Exception as e:
             print(f"[WARNING] Redis quiz cache set error: {e}")
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"[ERROR] Subtopic quiz generation error: {e}")
+        is_transient, _ = _is_transient_or_unavailable_model_error(e)
+        if is_transient:
+            raise HTTPException(
+                status_code=503,
+                detail="Gemini AI service is temporarily experiencing high demand. Please retry in a few seconds.",
+            )
         raise HTTPException(status_code=500, detail=f"Quiz generation error: {str(e)}")
 
 if __name__ == "__main__":
