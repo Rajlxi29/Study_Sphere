@@ -1,3 +1,5 @@
+import http from "http";
+import https from "https";
 import mongoose from "mongoose";
 import Roadmap from "../model/Roadmap.js";
 import Progress from "../model/Progress.js";
@@ -73,37 +75,87 @@ async function syncUserStatsAndBadges(userId, recordActivity = false) {
 }
 
 const FASTAPI_URL = process.env.FASTAPI_URL || "http://127.0.0.1:8000";
+const FASTAPI_TIMEOUT_MS = Number(process.env.FASTAPI_TIMEOUT_MS || 10 * 60 * 1000);
 
-// Call the FastAPI service running LangGraph pipeline
+// Post JSON with an explicit long timeout (Node's native fetch defaults to a 300s headersTimeout)
+function postJson(urlString, payload, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlString);
+    const transport = parsed.protocol === "https:" ? https : http;
+    const body = JSON.stringify(payload);
+
+    const req = transport.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          resolve({ status: res.statusCode || 500, text });
+        });
+      }
+    );
+
+    req.setTimeout(timeoutMs, () => {
+      const err = new Error(`FastAPI request timed out after ${Math.round(timeoutMs / 1000)}s`);
+      err.code = "ETIMEDOUT";
+      req.destroy(err);
+    });
+
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+// Call the FastAPI service running the LangGraph pipeline
 async function fetchRoadmapFromFastAPI(payload) {
   const body = typeof payload === "string" ? { topic: payload } : payload;
   try {
-    const response = await fetch(`${FASTAPI_URL}/generate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const { status, text } = await postJson(
+      `${FASTAPI_URL}/generate`,
+      body,
+      FASTAPI_TIMEOUT_MS
+    );
 
-    if (!response.ok) {
-      const errText = await response.text();
-      let detail = errText;
+    if (status < 200 || status >= 300) {
+      let detail = text;
       try {
-        const parsed = JSON.parse(errText);
+        const parsed = JSON.parse(text);
         if (parsed?.detail) detail = parsed.detail;
       } catch {
         // Keep raw text
       }
-      const err = new Error(detail || `FastAPI error (${response.status})`);
-      err.status = response.status;
+      const err = new Error(detail || `FastAPI error (${status})`);
+      err.status = status;
       throw err;
     }
 
-    const data = await response.json();
-    return data;
+    return JSON.parse(text);
   } catch (err) {
-    if (err.cause?.code === "ECONNREFUSED" || err.message.includes("fetch failed")) {
+    const code = err.code || err.cause?.code;
+    if (code === "ECONNREFUSED") {
       throw new Error(
         `FastAPI service is not running on ${FASTAPI_URL}. Run 'npm run fastapi' inside Backend/ or 'python fastapi_app.py'.`
+      );
+    }
+    if (code === "ETIMEDOUT") {
+      throw new Error(
+        `FastAPI generation timed out while processing "${body.topic}" (${err.message}). Check the FastAPI terminal logs.`
+      );
+    }
+    if (code === "ECONNRESET" || code === "EPIPE") {
+      throw new Error(
+        `FastAPI closed the connection unexpectedly while generating "${body.topic}" (${code}). Check the FastAPI terminal logs.`
       );
     }
     throw err;

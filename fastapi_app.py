@@ -29,8 +29,8 @@ redis_client = redis.Redis(
     port=REDIS_PORT,
     db=REDIS_DB,
     decode_responses=True,
-    socket_connect_timeout=1,
-    socket_timeout=1,
+    socket_connect_timeout=0.5,
+    socket_timeout=1.0,
 )
 
 @asynccontextmanager
