@@ -14,8 +14,18 @@ project_root = Path(__file__).resolve().parent
 # In-memory warm storage
 workflow = None
 
-# Initialize Redis client
-redis_client = redis.Redis(host='localhost', port=6379, db=0, decode_responses=True)
+# Initialize Redis client with configurable host/port and short timeouts for cross-platform reliability
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+REDIS_DB = int(os.getenv("REDIS_DB", 0))
+redis_client = redis.Redis(
+    host=REDIS_HOST,
+    port=REDIS_PORT,
+    db=REDIS_DB,
+    decode_responses=True,
+    socket_connect_timeout=1,
+    socket_timeout=1,
+)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -128,6 +138,7 @@ def generate_roadmap_and_quiz(req: GenerateRequest):
 
 if __name__ == "__main__":
     import uvicorn
+    host = os.getenv("FASTAPI_HOST", "127.0.0.1")
     port = int(os.getenv("FASTAPI_PORT", 8000))
-    print(f"Starting persistent FastAPI model server on http://127.0.0.1:{port}...")
-    uvicorn.run("fastapi_app:app", host="127.0.0.1", port=port, reload=False)
+    print(f"Starting persistent FastAPI model server on http://{host}:{port}...")
+    uvicorn.run("fastapi_app:app", host=host, port=port, reload=False)

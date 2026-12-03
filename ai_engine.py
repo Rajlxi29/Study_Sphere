@@ -16,14 +16,24 @@ project_root = Path(__file__).resolve().parent
 load_dotenv(project_root / ".env")
 load_dotenv(project_root / "Backend" / ".env")
 
-# Initialize Clients
-model = ChatGoogleGenerativeAI(
-    model="gemini-3.6-flash",
-    api_key=os.getenv("GEMINI_API_KEY"),
-    temperature=0
-)
+# Initialize Clients safely (lazy fallback if API keys are missing)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+if GEMINI_API_KEY:
+    model = ChatGoogleGenerativeAI(
+        model="gemini-3.6-flash",
+        api_key=GEMINI_API_KEY,
+        temperature=0
+    )
+else:
+    model = None
+    print("[WARNING] GEMINI_API_KEY is not set. Roadmap and quiz generation will fail until configured.")
 
-tavily_client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+if TAVILY_API_KEY:
+    tavily_client = TavilyClient(api_key=TAVILY_API_KEY)
+else:
+    tavily_client = None
+    print("[WARNING] TAVILY_API_KEY is not set. Article search will return empty lists.")
 
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
 if YOUTUBE_API_KEY:
@@ -63,7 +73,20 @@ class MindMap(BaseModel):
     definition: str
     subtopics: List[Subtopic]
 
-struct_model = model.with_structured_output(MindMap)
+def _get_model():
+    global model
+    if model is None:
+        key = os.getenv("GEMINI_API_KEY")
+        if not key:
+            raise RuntimeError("GEMINI_API_KEY is not configured in environment variables.")
+        model = ChatGoogleGenerativeAI(
+            model="gemini-3.6-flash",
+            api_key=key,
+            temperature=0,
+        )
+    return model
+
+struct_model = model.with_structured_output(MindMap) if model else None
 
 class Question(BaseModel):
     question: str
@@ -79,7 +102,7 @@ class Quiz(BaseModel):
     questions: List[Question]
     subtopic_quizzes: List[SubtopicQuiz] = []
 
-quiz_struct_model = model.with_structured_output(Quiz)
+quiz_struct_model = model.with_structured_output(Quiz) if model else None
 
 class Flashcard(BaseModel):
     front: str
@@ -88,7 +111,7 @@ class Flashcard(BaseModel):
 class FlashcardDeck(BaseModel):
     cards: List[Flashcard]
 
-flashcard_struct_model = model.with_structured_output(FlashcardDeck)
+flashcard_struct_model = model.with_structured_output(FlashcardDeck) if model else None
 
 # ==========================================
 # PROMPTS
@@ -155,6 +178,8 @@ For each flashcard:
 # ==========================================
 
 def search_articles(query: str, max_results: int = 3) -> List[str]:
+    if not tavily_client:
+        return []
     try:
         response = tavily_client.search(
             query=f"{query} tutorial explanation",
@@ -210,7 +235,8 @@ def roadmapnode(state: SubjectState):
     humquery = HumanMessage(content=state["topic"])
     query = [sysquery, humquery]
 
-    response = struct_model.invoke(query)
+    runner = struct_model or _get_model().with_structured_output(MindMap)
+    response = runner.invoke(query)
     roadmap = response.model_dump()
     return {"roadmap": roadmap}
 
@@ -233,7 +259,8 @@ def quiznode(state: SubjectState):
     humquery = HumanMessage(content=state["topic"])
     query = [sysquery, humquery]
 
-    response = quiz_struct_model.invoke(query)
+    runner = quiz_struct_model or _get_model().with_structured_output(Quiz)
+    response = runner.invoke(query)
     quiz = response.model_dump()
     return {"quiz": quiz}
 
@@ -242,7 +269,8 @@ def flashcardnode(state: SubjectState):
     humquery = HumanMessage(content=state["topic"])
     query = [sysquery, humquery]
 
-    response = flashcard_struct_model.invoke(query)
+    runner = flashcard_struct_model or _get_model().with_structured_output(FlashcardDeck)
+    response = runner.invoke(query)
     flashcards = response.model_dump()
     return {"flashcards": flashcards}
 
