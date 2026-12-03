@@ -1,6 +1,6 @@
 import React, { memo } from 'react';
 import { Handle, Position } from '@xyflow/react';
-import { CheckCircle2, Circle, Loader, Sparkles } from 'lucide-react';
+import { CheckCircle2, Circle, Loader } from 'lucide-react';
 import './RoadmapFlow.css';
 
 const statusConfig = {
@@ -32,7 +32,6 @@ function SubSubtopicFlowNode({ data, selected }) {
     id,
     title,
     status = 'not-started',
-    parentSubtopicId,
     parentTopicId,
     onOpenTopic
   } = data;

@@ -6,7 +6,6 @@ import {
   Circle,
   Loader,
   ChevronRight,
-  BookOpen,
   GitBranch,
   List,
   Sparkles,
