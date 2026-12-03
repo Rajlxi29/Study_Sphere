@@ -1,4 +1,11 @@
 import os
+import io
+import base64
+import hashlib
+import zipfile
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 import concurrent.futures
 from typing import TypedDict, List, Literal, Any
 from dotenv import load_dotenv
@@ -46,11 +53,12 @@ else:
 # STATE & MODELS
 # ==========================================
 
-class SubjectState(TypedDict):
+class SubjectState(TypedDict, total=False):
     topic: str
-    previous_score: str
-    knowledge_level: str
-    goal: str
+    previous_score: str | None
+    knowledge_level: str | None
+    goal: str | None
+    syllabus_text: str | None
     roadmap: dict[str, Any]
     quiz: dict[str, Any]
     flashcards: dict[str, Any]
@@ -227,13 +235,21 @@ def roadmapnode(state: SubjectState):
 
     k_level = state.get("knowledge_level")
     goal = state.get("goal")
+    syllabus_text = state.get("syllabus_text")
 
-    if k_level or goal:
+    if k_level or goal or syllabus_text:
         dynamic_prompt += "\n\nAdditional Context:\n"
         if k_level:
             dynamic_prompt += f"- The user's current knowledge level is: {k_level}. Tailor the depth of the roadmap accordingly.\n"
         if goal:
             dynamic_prompt += f"- The user's learning goal is: {goal}. Focus the topics to specifically help them achieve this goal.\n"
+        if syllabus_text:
+            trimmed = syllabus_text.strip()[:12000]
+            dynamic_prompt += (
+                "- Use the following uploaded syllabus content as the primary curriculum outline "
+                "(preserve its units, topics, and logical sequence):\n"
+                f"---\n{trimmed}\n---\n"
+            )
 
     sysquery = SystemMessage(content=dynamic_prompt)
     humquery = HumanMessage(content=state["topic"])
@@ -371,4 +387,73 @@ For each question:
     runner = focused_quiz_struct_model or _get_model().with_structured_output(FocusedQuiz)
     response = runner.invoke([sysquery, humquery])
     return response.model_dump()
+
+
+def extract_syllabus_text(file_name: str, file_content_base64: str) -> str:
+    """Extract plain text from uploaded TXT, DOCX, or PDF bytes encoded as base64."""
+    raw_bytes = base64.b64decode(file_content_base64)
+    ext = Path(file_name or "").suffix.lower()
+
+    if ext in (".txt", ".md", ".csv", ""):
+        for enc in ("utf-8", "utf-16", "latin-1"):
+            try:
+                return raw_bytes.decode(enc).strip()
+            except UnicodeDecodeError:
+                continue
+        raise ValueError("Unable to decode text file.")
+
+    if ext == ".docx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            paragraphs = []
+            for p in root.iter():
+                if p.tag.endswith("}p"):
+                    texts = [t.text for t in p.iter() if t.tag.endswith("}t") and t.text]
+                    if texts:
+                        paragraphs.append("".join(texts))
+            return "\n".join(paragraphs).strip()
+        except Exception as e:
+            raise ValueError(f"Failed to parse DOCX file: {e}") from e
+
+    if ext == ".pdf":
+        # 1. Try pypdf if installed
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(raw_bytes))
+            pages = [page.extract_text() or "" for page in reader.pages]
+            text = "\n".join(pages).strip()
+            if text:
+                return text
+        except ImportError:
+            pass
+        except Exception as e:
+            raise ValueError(f"Failed to parse PDF file: {e}") from e
+
+        # 2. Cross-platform fallback to poppler pdftotext CLI if available
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                tmp.write(raw_bytes)
+                tmp_path = tmp.name
+            try:
+                res = subprocess.run(
+                    ["pdftotext", tmp_path, "-"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip()
+            finally:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+        except FileNotFoundError:
+            raise ValueError("PDF parsing requires 'pypdf'. Install it with: pip install pypdf")
+        except Exception as e:
+            raise ValueError(f"Failed to extract PDF text: {e}") from e
+
+        raise ValueError("Could not extract readable text from the PDF file.")
+
+    raise ValueError(f"Unsupported syllabus file type: {ext or 'unknown'}")
 

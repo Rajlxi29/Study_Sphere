@@ -272,40 +272,60 @@ async function fetchFocusedQuizFromFastAPI(payload) {
 // ─── API Controllers ─────────────────────────────────────────────────────────
 
 // POST /api/roadmaps/generate
-// Receives topic, calls FastAPI endpoint running test.ipynb, takes response through Express,
+// Receives topic (and optional syllabus file/context), calls FastAPI LangGraph endpoint,
 // stores in MongoDB, and initializes user progress.
 export const generateRoadmap = async (req, res) => {
   try {
-    const { topic } = req.body;
-    if (!topic || !topic.trim()) {
-      return res.status(400).json({ message: "Topic name is required." });
+    const { topic, fileName, fileContentBase64, knowledgeLevel, goal } = req.body;
+    const rawTopic = (topic && topic.trim()) || (fileName ? fileName.replace(/\.(pdf|docx|txt|md)$/i, "").trim() : "");
+    if (!rawTopic) {
+      return res.status(400).json({ message: "Topic name or syllabus file is required." });
     }
 
-    const cleanTopic = topic.trim();
+    const cleanTopic = rawTopic;
     const potentialSlug = slugify(cleanTopic);
+    const hasCustomContext = Boolean(fileContentBase64 || knowledgeLevel || goal);
 
-    // 1. Check if already built and saved in MongoDB
-    let roadmap = await Roadmap.findOne({
-      $or: [
-        { slug: potentialSlug },
-        { title: new RegExp(`^${cleanTopic}$`, "i") },
-      ],
-    });
+    let roadmap = null;
+    if (!hasCustomContext) {
+      const escapedTopic = cleanTopic.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      roadmap = await Roadmap.findOne({
+        $or: [
+          { slug: potentialSlug },
+          { title: new RegExp(`^${escapedTopic}$`, "i") },
+        ],
+      });
+    }
 
-    // 2. If new roadmap request, call FastAPI and take response directly
+    // 2. If new roadmap request (or custom syllabus/level/goal), call FastAPI
     if (!roadmap) {
-      console.log(`Generating new roadmap for "${cleanTopic}" via FastAPI service...`);
-      const notebookResponse = await fetchRoadmapFromFastAPI(cleanTopic);
+      let previousScore = null;
+      if (req.user && typeof req.user.averageQuizScore === "number" && req.user.averageQuizScore > 0) {
+        previousScore = `${req.user.averageQuizScore}%`;
+      }
 
+      console.log(`Generating new roadmap for "${cleanTopic}" via FastAPI service...`);
+      const notebookResponse = await fetchRoadmapFromFastAPI({
+        topic: cleanTopic,
+        previous_score: previousScore,
+        knowledge_level: knowledgeLevel || null,
+        goal: goal || null,
+        file_name: fileName || null,
+        file_content_base64: fileContentBase64 || null,
+      });
 
       if (!notebookResponse || !notebookResponse.roadmap) {
         return res.status(500).json({
-          message: "No roadmap structure was returned by test.ipynb.",
+          message: "No roadmap structure was returned by the AI engine.",
         });
       }
 
       // Format response and save into MongoDB
       const formatted = formatNotebookRoadmap(notebookResponse, cleanTopic);
+      const existingSlug = await Roadmap.findOne({ slug: formatted.slug }).select("_id").lean();
+      if (existingSlug) {
+        formatted.slug = `${formatted.slug}-${Date.now().toString(36)}`;
+      }
       if (req.user) {
         formatted.userId = req.user._id;
       }

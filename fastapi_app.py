@@ -1,5 +1,6 @@
 import os
 import json
+import hashlib
 import redis
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -7,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from ai_engine import build_workflow, generate_focused_quiz
+from ai_engine import build_workflow, generate_focused_quiz, extract_syllabus_text
 
 project_root = Path(__file__).resolve().parent
 
@@ -56,6 +57,9 @@ class GenerateRequest(BaseModel):
     previous_score: str | None = None
     knowledge_level: str | None = None
     goal: str | None = None
+    syllabus_text: str | None = None
+    file_name: str | None = None
+    file_content_base64: str | None = None
 
 class QuizRequest(BaseModel):
     topic: str
@@ -86,10 +90,22 @@ def generate_roadmap_and_quiz(req: GenerateRequest):
         raise HTTPException(status_code=400, detail="Topic must not be empty.")
 
     clean_topic = req.topic.strip()
+    syllabus_text = req.syllabus_text
+    if not syllabus_text and req.file_content_base64:
+        try:
+            syllabus_text = extract_syllabus_text(req.file_name or "", req.file_content_base64)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
     score_suffix = f":{req.previous_score}" if req.previous_score else ""
     kl_suffix = f":{req.knowledge_level}" if req.knowledge_level else ""
     goal_suffix = f":{req.goal}" if req.goal else ""
-    cache_key = f"learnxyz:roadmap:{clean_topic.lower()}{score_suffix}{kl_suffix}{goal_suffix}"
+    syl_suffix = (
+        f":{hashlib.sha256(syllabus_text.encode('utf-8')).hexdigest()[:12]}"
+        if syllabus_text
+        else ""
+    )
+    cache_key = f"learnxyz:roadmap:{clean_topic.lower()}{score_suffix}{kl_suffix}{goal_suffix}{syl_suffix}"
 
     # Redis cache check
     try:
@@ -109,7 +125,8 @@ def generate_roadmap_and_quiz(req: GenerateRequest):
             "topic": clean_topic,
             "previous_score": req.previous_score,
             "knowledge_level": req.knowledge_level,
-            "goal": req.goal
+            "goal": req.goal,
+            "syllabus_text": syllabus_text,
         })
 
         roadmap = final_state.get("roadmap")
