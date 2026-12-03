@@ -1,121 +1,201 @@
 # LearnXYZ
 
-LearnXYZ is an AI-powered learning platform that helps users learn any topic by generating a structured learning roadmap and providing relevant learning resources.
+LearnXYZ is an AI-powered learning platform that turns any topic or syllabus document into a structured, interactive learning roadmap with curated YouTube videos, web articles, flashcards, and progressive quizzes.
 
-The platform takes a topic from the user and breaks it down into a logical sequence of subtopics and concepts, making it easier for the user to understand what they should learn and in what order.
+---
 
-## Project Goal
+## Key Features
 
-The platform provides:
+- **AI-Generated Learning Roadmaps**: Breaks any topic or uploaded syllabus (`PDF`, `DOCX`, `TXT`) into a logical progression of milestones, subtopics, and core concepts with difficulty levels (`Low`, `Medium`, `High`) and definitions.
+- **Interactive Mindmap & Timeline Views**: Visualizes roadmaps using `@xyflow/react` with **Vertical Tree** and **Horizontal Pipeline** layouts, expand/collapse controls, status filtering, minimap, and a **Timeline List** view.
+- **Automated Resource Curation**: Parallelized fetching of YouTube tutorials (YouTube Data API v3) and educational articles (Tavily Search API).
+- **Topic, Subtopic & Progressive Quizzes**: Generates a general mastery quiz, per-section quizzes, and on-demand subtopic quizzes (`/generate-quiz`), scaling difficulty using the learner's previous quiz scores, knowledge level, and goal.
+- **Spaced Repetition Flashcards**: Generates 10 high-yield Q&A flashcards per roadmap, persisted in MongoDB and served in an interactive flip-card study deck (`/flashcards/:id`).
+- **Distributed Redis Caching**: FastAPI caches generated roadmaps and focused quizzes in Redis (24-hour TTL) with short connection timeouts for graceful fallback if Redis is offline.
+- **Auth, Stats & Progress Tracking**: Email/password JWT auth and Google OAuth (`@react-oauth/google`), profile editing, daily streaks, badges, quiz history, and per-topic progress persisted in MongoDB.
 
-* Learning roadmap for any topic
-* Important subtopics and concepts
-* Difficulty levels for concepts
-* YouTube videos related to each topic
-* Relevant articles/resources
-* Quizzes to measure learning progress
-* User dashboard containing previously searched topics
-* Progress tracking
+---
 
 ## Architecture
 
-LearnXYZ has evolved into a full-stack application composed of three main services:
+LearnXYZ consists of three services plus MongoDB and Redis:
 
-1. **Frontend (React/Vite)**
-   - Interactive user interface built with React, Vite, and `@xyflow/react` for rendering mindmap-style roadmaps.
-   - User authentication and dashboard views to track progress.
+```text
+Frontend (React 19 + Vite + @xyflow/react)
+   │  REST API (/api/auth, /api/roadmaps)
+   ▼
+Backend (Node.js + Express 5 + Mongoose) ──► MongoDB
+   │  HTTP POST /generate & /generate-quiz
+   ▼
+AI Engine (Python + FastAPI + LangGraph) ──► Redis (Port 6379 cache)
+   │
+   ├── Gemini LLM (Roadmap, Flashcards, Quizzes)
+   ├── YouTube Data API v3 (Video links)
+   └── Tavily API (Educational articles)
+```
 
-2. **Backend (Node.js/Express)**
-   - REST API connecting the frontend to the database and the AI generation engine.
-   - Uses MongoDB (Mongoose) for persistent storage of users, roadmaps, and progress (replacing the old `module.json` file storage).
-   - Handles user authentication (JWT/bcrypt).
+### Project Structure
 
-3. **AI Engine (Python/FastAPI)**
-   - A persistent FastAPI server that orchestrates the LangGraph workflow, encapsulated in modular Python files (`ai_engine.py`).
-   - Features parallelized node execution for YouTube and Article retrieval to reduce network latency.
-   - Implements distributed caching using **Redis** to store and instantly return previously generated roadmaps, saving on LLM costs and ensuring scalability.
+```text
+LearnXYZ/
+├── ai_engine.py                  # LangGraph workflow, Pydantic schemas, syllabus parser, LLM & search nodes
+├── fastapi_app.py                # FastAPI server with Redis caching (/generate, /generate-quiz, /health)
+├── docker-compose.yml            # Redis service container (port 6379, AOF persistence)
+├── requirement.txt               # Python dependencies
+├── tests/
+│   └── test_ai_engine.py         # Python unit tests (syllabus extraction & health check)
+├── Backend/
+│   ├── server.js                 # Express API entry point
+│   ├── config/db.js              # MongoDB connection
+│   ├── controllers/              # authController.js, roadmapController.js
+│   ├── middleware/               # JWT protect & optionalAuth
+│   ├── model/                    # Mongoose schemas: User, Roadmap, Progress
+│   ├── routes/                   # authRoute.js, roadmapRoute.js
+│   ├── scripts/run_fastapi.js    # Cross-platform Python launcher (Linux/macOS/Windows)
+│   ├── utils/roadmapFormatter.js # Roadmap/quiz/flashcard formatting & resolution helpers
+│   └── test/roadmapHelpers.test.js # Node test suite
+└── Frontend/
+    ├── src/api/axios.js          # Axios instance with JWT interceptor
+    ├── src/context/AppContext.jsx# Global auth, roadmap, syllabus & progress state
+    ├── src/components/roadmap/   # React Flow custom nodes & canvas (RoadmapFlow)
+    └── src/pages/                # Landing, Auth, Dashboard, UploadSyllabus, RoadmapView, TopicDetail, QuizPage, FlashcardsPage, Profile
+```
+
+---
 
 ## LangGraph Workflow
-
-LangGraph orchestrates the different stages of roadmap generation.
 
 ```text
 START
   ↓
-Roadmap Node (Generates Subtopics & Concepts tailored to user's knowledge level and goal)
+roadmap (Roadmap Node: generates structured MindMap tailored to syllabus text, knowledge_level & goal)
   ↓
-YouTube Node (Parallelized search for video resources)
+youtube (Fast YouTube Node: parallel ThreadPoolExecutor search for tutorial videos)
   ↓
-Article Node (Parallelized search for text resources)
+article (Fast Article Node: parallel ThreadPoolExecutor search via Tavily)
   ↓
-Flashcard Node (Generates Spaced Repetition flashcards)
+flashcards (Flashcard Node: generates 10 high-yield SRS Q&A flashcards)
   ↓
-Quiz Node (Generates MCQ assessments dynamically scaled based on previous scores)
+quiz (Quiz Node: generates 5 general questions + 3 questions per section, scaled by previous_score)
   ↓
 END
 ```
 
-The roadmap acts as the central object progressively enriched by the other nodes in the state.
-
-## Responsibilities of Each Node
-
-### Roadmap Node
-* Understanding the user's topic, current knowledge level, and learning goal
-* Creating a tailored learning structure (Foundations → Intermediate → Advanced)
-* Generating concepts, assigning difficulty, and providing definitions
-
-### YouTube Node
-* Optimized parallel searching for relevant videos
-* Adding video information (URLs) to the roadmap
-
-### Article Node
-* Optimized parallel searching for educational articles
-* Adding article URLs to the roadmap
-
-### Flashcard Node
-* Generating high-yield Q&A flashcards for Spaced Repetition Systems (SRS)
-* Highlighting key definitions and critical facts
-
-### Quiz Node
-* Generating a multiple-choice quiz based on the overall topic, as well as unique, specific quizzes for EACH subtopic.
-* Scaling difficulty automatically based on the user's past quiz scores (Progressive Quizzes)
-* Providing options, answers, and explanations
+---
 
 ## Development Status
 
-| Component                  | Status            |
-| -------------------------- | ----------------- |
-| User topic input           | Completed         |
-| Personalized Learning Path | Completed         |
-| Roadmap generation         | Completed         |
-| Pydantic roadmap structure | Completed         |
-| LangGraph workflow         | Completed         |
-| Database storage (MongoDB) | Completed         |
-| YouTube node               | Completed         |
-| Article node               | Completed         |
-| Flashcard generation       | Completed         |
-| Progressive Quiz generation| Completed         |
-| React Frontend & Visuals   | Completed         |
-| Progress tracking          | Completed/Ongoing |
-| Dashboard                  | Completed/Ongoing |
+| Component | Status | Notes |
+| --- | --- | --- |
+| User auth (JWT + Google OAuth) | Completed | Login, signup (with role & interests), Google OAuth, profile edit |
+| Topic & syllabus upload generation | Completed | Extracts text from TXT, DOCX, and PDF; supports knowledge level & goal |
+| Interactive React Flow roadmap UI | Completed | Vertical/horizontal layouts, filters, minimap, list view |
+| Parallel YouTube & article curation | Completed | YouTube v3 + Tavily search with graceful missing-key fallbacks |
+| Redis distributed caching | Completed | Configurable host/port, 1s socket timeout, 24h TTL |
+| Topic, subtopic & progressive quizzes | Completed | Section quizzes + on-demand `/generate-quiz` + accurate scoring |
+| Flashcards (SRS deck) | Completed | Stored in MongoDB, `GET /api/roadmaps/:id/flashcards`, interactive UI |
+| User streaks, badges & dashboard stats | Completed | Persisted in MongoDB `User` & `Progress` schemas |
+| Unit tests & cross-platform launcher | Completed | `Backend` (`node --test`), Python (`unittest`), `run_fastapi.js` |
 
-## Getting Started
+---
 
-*(Ensure you have configured your `.env` variables for MongoDB, API keys, etc.)*
+## Getting Started (Fedora / Linux & Windows)
 
-1. **Start the AI Engine:**
-   *(Ensure you have a local Redis server running on port 6379 for caching)*
+### Prerequisites
+
+- **Node.js** (v18+ recommended)
+- **Python** (3.10+)
+- **MongoDB** (local or MongoDB Atlas)
+- **Redis** (via Docker, WSL/Memurai on Windows, or local package on Linux, port `6379`)
+
+### 1. Configure Environment Variables
+
+Create `.env` (or `Backend/.env`) for the AI Engine and Express Backend:
+
+```env
+# AI Engine
+GEMINI_API_KEY=your_gemini_api_key
+TAVILY_API_KEY=your_tavily_api_key     # Optional (returns empty articles if omitted)
+YOUTUBE_API_KEY=your_youtube_api_key   # Optional (returns fallback if omitted)
+FASTAPI_HOST=127.0.0.1
+FASTAPI_PORT=8000
+REDIS_HOST=localhost
+REDIS_PORT=6379
+REDIS_DB=0
+
+# Express Backend
+PORT=5000
+MONGO_URI=your_mongodb_connection_string
+JWT_SECRET=your_jwt_secret
+FASTAPI_URL=http://127.0.0.1:8000
+```
+
+Create `Frontend/.env` for the React app:
+
+```env
+VITE_API_URL=http://localhost:5000/api
+VITE_GOOGLE_CLIENT_ID=your_google_oauth_client_id
+```
+
+### 2. Install Dependencies
+
+**Fedora / Linux:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirement.txt
+
+cd Backend && npm install
+cd ../Frontend && npm install
+```
+
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirement.txt
+
+cd Backend; npm install
+cd ..\Frontend; npm install
+```
+
+### 3. Start Services
+
+1. **Start Redis** (using Docker Compose from the project root):
+   ```bash
+   docker compose up -d
+   ```
+
+2. **Start the AI Engine (FastAPI)** *(automatically detects `.venv` on both Linux and Windows)*:
    ```bash
    cd Backend
    npm run fastapi
    ```
-2. **Start the Node Backend:**
+   *(Verify via `http://127.0.0.1:8000/health`.)*
+
+3. **Start the Express Backend**:
    ```bash
    cd Backend
    npm run dev
    ```
-3. **Start the Frontend:**
+
+4. **Start the React Frontend**:
    ```bash
    cd Frontend
    npm run dev
    ```
+
+---
+
+## Running Tests & Checks
+
+```bash
+# Backend unit tests
+cd Backend && npm test
+
+# Python unit tests (Linux/Fedora: .venv/bin/python, Windows: .venv\Scripts\python.exe)
+.venv/bin/python -m unittest discover -s tests -v
+
+# Frontend lint & build
+cd Frontend && npm run lint && npm run build
+```
