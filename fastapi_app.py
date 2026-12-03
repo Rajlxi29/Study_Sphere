@@ -14,8 +14,15 @@ project_root = Path(__file__).resolve().parent
 # In-memory warm storage
 workflow = None
 
-# Initialize Redis client
-redis_client = redis.Redis(host='localhost', port=6379, db=0, decode_responses=True)
+# Initialize Redis client (short timeouts so missing Redis fails fast instead of stalling)
+redis_client = redis.Redis(
+    host='localhost',
+    port=6379,
+    db=0,
+    decode_responses=True,
+    socket_connect_timeout=0.5,
+    socket_timeout=1.0,
+)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -120,6 +127,8 @@ def generate_roadmap_and_quiz(req: GenerateRequest):
             
         return result
 
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"[ERROR] Generation error: {e}")
         raise HTTPException(
