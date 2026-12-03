@@ -3,7 +3,70 @@ import { fileURLToPath } from "url";
 import mongoose from "mongoose";
 import Roadmap from "../model/Roadmap.js";
 import Progress from "../model/Progress.js";
-import User from "../model/User.js";
+import User, { DEFAULT_BADGES } from "../model/User.js";
+
+// Recompute user stats, daily streak, and earned badges
+async function syncUserStatsAndBadges(userId, recordActivity = false) {
+  if (!userId) return;
+  const user = await User.findById(userId);
+  if (!user) return;
+
+  const allProgress = await Progress.find({ userId }).lean();
+  const totalTopicsCompleted = allProgress.reduce(
+    (sum, p) => sum + (p.completedCount || 0),
+    0
+  );
+
+  const allQuizEntries = allProgress.flatMap((p) => p.quizScores || []);
+  const totalQuizzesTaken = allQuizEntries.length;
+  const averageQuizScore =
+    totalQuizzesTaken > 0
+      ? Math.round(
+          allQuizEntries.reduce((sum, q) => sum + (q.score || 0), 0) / totalQuizzesTaken
+        )
+      : 0;
+  const maxQuizScore = allQuizEntries.reduce((max, q) => Math.max(max, q.score || 0), 0);
+
+  let streak = user.streak || 0;
+  let lastActiveDate = user.lastActiveDate || null;
+
+  if (recordActivity) {
+    const today = new Date().toISOString().split("T")[0];
+    if (lastActiveDate !== today) {
+      const yesterdayDate = new Date();
+      yesterdayDate.setUTCDate(yesterdayDate.getUTCDate() - 1);
+      const yesterday = yesterdayDate.toISOString().split("T")[0];
+      streak = lastActiveDate === yesterday ? streak + 1 : 1;
+      lastActiveDate = today;
+    } else if (streak === 0) {
+      streak = 1;
+    }
+  }
+
+  const earnedMap = {
+    "first-roadmap": allProgress.length >= 1,
+    "topic-explorer": totalTopicsCompleted >= 5,
+    "quiz-starter": totalQuizzesTaken >= 1,
+    "quiz-master": maxQuizScore >= 80,
+    "streak-3": streak >= 3,
+    "streak-7": streak >= 7,
+  };
+
+  const baseBadges =
+    Array.isArray(user.badges) && user.badges.length > 0 ? user.badges : DEFAULT_BADGES;
+  const badges = baseBadges.map((b) => ({
+    ...b,
+    earned: Boolean(b.earned || earnedMap[b.id]),
+  }));
+
+  user.totalTopicsCompleted = totalTopicsCompleted;
+  user.totalQuizzesTaken = totalQuizzesTaken;
+  user.averageQuizScore = averageQuizScore;
+  user.streak = streak;
+  user.lastActiveDate = lastActiveDate;
+  user.badges = badges;
+  await user.save();
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -353,6 +416,7 @@ export const generateRoadmap = async (req, res) => {
           progressPercentage: 0,
         });
       }
+      await syncUserStatsAndBadges(req.user._id, true);
     }
 
     res.status(200).json({
@@ -369,7 +433,10 @@ export const generateRoadmap = async (req, res) => {
 // GET /api/roadmaps
 export const getAllRoadmaps = async (req, res) => {
   try {
-    const roadmaps = await Roadmap.find().sort({ createdAt: -1 }).lean();
+    const query = req.user
+      ? { $or: [{ userId: req.user._id }, { userId: null }] }
+      : { userId: null };
+    const roadmaps = await Roadmap.find(query).sort({ createdAt: -1 }).lean();
 
     let userProgressMap = {};
     if (req.user) {
@@ -400,7 +467,12 @@ export const getRoadmapById = async (req, res) => {
     const { id } = req.params;
 
     const roadmap = await Roadmap.findOne({
-      $or: [{ _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null }, { slug: id }],
+      $or: [
+        { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null },
+        { slug: id },
+        { "nodes.id": id },
+        { "nodes.subtopics.id": id },
+      ],
     }).lean();
 
     if (!roadmap) {
@@ -504,15 +576,8 @@ export const updateProgress = async (req, res) => {
 
     await progress.save();
 
-    // Update user stats in User document
-    const allUserProgress = await Progress.find({ userId: req.user._id });
-    const totalCompletedAcrossAll = allUserProgress.reduce(
-      (sum, p) => sum + (p.completedCount || 0),
-      0
-    );
-    await User.findByIdAndUpdate(req.user._id, {
-      totalTopicsCompleted: totalCompletedAcrossAll,
-    });
+    // Update user stats, streak, and badges
+    await syncUserStatsAndBadges(req.user._id, true);
 
     res.status(200).json({
       success: true,
@@ -694,6 +759,7 @@ export const submitQuiz = async (req, res) => {
 
       progress.quizScores.push({
         quizId: targetQuiz.id || id || `${roadmap.slug}-quiz`,
+        quizTitle: targetQuiz.title || `${roadmap.title} Quiz`,
         score,
         correctCount,
         totalQuestions: questions.length,
@@ -702,18 +768,7 @@ export const submitQuiz = async (req, res) => {
       });
 
       await progress.save();
-
-      // Recalculate average user quiz score
-      const allUserProgress = await Progress.find({ userId: req.user._id });
-      let allScores = [];
-      allUserProgress.forEach((p) => {
-        (p.quizScores || []).forEach((qs) => allScores.push(qs.score));
-      });
-
-      if (allScores.length > 0) {
-        const avgScore = Math.round(allScores.reduce((a, b) => a + b, 0) / allScores.length);
-        await User.findByIdAndUpdate(req.user._id, { averageQuizScore: avgScore });
-      }
+      await syncUserStatsAndBadges(req.user._id, true);
     }
 
     res.status(200).json({
@@ -737,6 +792,12 @@ export const getDashboardSummary = async (req, res) => {
     }
 
     const user = await User.findById(req.user._id).select("-password").lean();
+    if (user) {
+      user.joinedAt = user.createdAt;
+      if (!Array.isArray(user.badges) || user.badges.length === 0) {
+        user.badges = DEFAULT_BADGES;
+      }
+    }
     const progressList = await Progress.find({ userId: req.user._id })
       .populate("roadmapId")
       .sort({ lastAccessedAt: -1 })
@@ -747,15 +808,28 @@ export const getDashboardSummary = async (req, res) => {
       .map((p) => ({
         id: p.roadmapId.slug || p.roadmapId._id,
         title: p.roadmapId.title,
-        uploadedAt: p.createdAt ? p.createdAt.toISOString().split("T")[0] : "2026-08-10",
+        uploadedAt: p.createdAt ? p.createdAt.toISOString().split("T")[0] : new Date().toISOString().split("T")[0],
         progress: p.progressPercentage || 0,
         completedCount: p.completedCount || 0,
         totalTopics: p.totalCount || p.roadmapId.totalTopics || 20,
       }));
 
+    const quizResults = progressList
+      .flatMap((p) =>
+        (p.quizScores || []).map((qs) => ({
+          quizId: qs.quizId,
+          title: qs.quizTitle || `${p.roadmapId?.title || p.roadmapSlug || "Topic"} Quiz`,
+          score: qs.score,
+          date: qs.takenAt ? new Date(qs.takenAt).toLocaleDateString() : "",
+          takenAt: qs.takenAt ? new Date(qs.takenAt).getTime() : 0,
+        }))
+      )
+      .sort((a, b) => b.takenAt - a.takenAt);
+
     res.status(200).json({
       user,
       syllabi,
+      quizResults,
     });
   } catch (error) {
     res.status(500).json({ message: error.message });

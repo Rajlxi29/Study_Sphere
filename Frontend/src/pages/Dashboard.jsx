@@ -50,7 +50,7 @@ export default function Dashboard() {
             <div>
               <h1 className="ds-greeting font-display">
                 Good {new Date().getHours() < 12 ? 'morning' : new Date().getHours() < 17 ? 'afternoon' : 'evening'},{' '}
-                <span className="ds-name">{user.name.split(' ')[0]}</span> 👋
+                <span className="ds-name">{(user.name || 'Learner').split(' ')[0]}</span> 👋
               </h1>
               <p className="ds-sub">Here's your learning overview for today.</p>
             </div>
@@ -206,7 +206,7 @@ export default function Dashboard() {
                   <Link to="/profile" className="ds-section-action">View all</Link>
                 </div>
                 <div className="ds-badges-row">
-                  {user.badges.filter(b => b.earned).map(b => (
+                  {(user.badges || []).filter(b => b.earned).map(b => (
                     <div key={b.id} className="ds-badge-item" title={b.description}>
                       <span>{b.icon}</span>
                       <span className="ds-badge-name">{b.name}</span>

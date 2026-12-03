@@ -1,6 +1,29 @@
-import User from "../model/User.js";
+import User, { DEFAULT_BADGES } from "../model/User.js";
 import jwt from "jsonwebtoken";
 
+function formatUserResponse(user, includeToken = false) {
+    const payload = {
+        _id: user._id,
+        name: user.name,
+        email: user.email,
+        avatar: user.avatar,
+        authProvider: user.authProvider,
+        isAdmin: user.isAdmin,
+        role: user.role || "",
+        interests: user.interests || [],
+        streak: user.streak || 0,
+        totalTopicsCompleted: user.totalTopicsCompleted || 0,
+        totalQuizzesTaken: user.totalQuizzesTaken || 0,
+        averageQuizScore: user.averageQuizScore || 0,
+        badges: Array.isArray(user.badges) && user.badges.length > 0 ? user.badges : DEFAULT_BADGES,
+        createdAt: user.createdAt,
+        joinedAt: user.createdAt,
+    };
+    if (includeToken) {
+        payload.token = generateToken(user._id);
+    }
+    return payload;
+}
 
 // @desc    Auth user & get token
 // @route   POST /api/auth/login
@@ -15,15 +38,7 @@ export const login = async (req, res) => {
         const user = await User.findOne({ email });
 
         if (user && (await user.comparePassword(password))) {
-            return res.json({
-                _id: user._id,
-                name: user.name,
-                email: user.email,
-                avatar: user.avatar,
-                authProvider: user.authProvider,
-                token: generateToken(user._id),
-                isAdmin: user.isAdmin,
-            });
+            return res.json(formatUserResponse(user, true));
         } else {
             return res.status(401).json({ message: "Invalid email or password" });
         }
@@ -37,7 +52,7 @@ export const login = async (req, res) => {
 // @access  Public
 export const register = async (req, res) => {
     try {
-        const { name, email, password } = req.body;
+        const { name, email, password, role, interests } = req.body;
         if (!name || !email || !password) {
             return res.status(400).json({ message: "Please provide all required fields" });
         }
@@ -48,18 +63,17 @@ export const register = async (req, res) => {
             return res.status(400).json({ message: "User with this email already exists" });
         }
 
-        const user = await User.create({ name, email, password, authProvider: "local" });
+        const user = await User.create({
+            name,
+            email,
+            password,
+            role: role || "",
+            interests: Array.isArray(interests) ? interests : [],
+            authProvider: "local",
+        });
 
         if (user) {
-            return res.status(201).json({
-                _id: user._id,
-                name: user.name,
-                email: user.email,
-                avatar: user.avatar,
-                authProvider: user.authProvider,
-                token: generateToken(user._id),
-                isAdmin: user.isAdmin,
-            });
+            return res.status(201).json(formatUserResponse(user, true));
         } else {
             return res.status(400).json({ message: "Invalid user data" });
         }
@@ -143,15 +157,7 @@ export const googleAuth = async (req, res) => {
             }
         }
 
-        return res.json({
-            _id: user._id,
-            name: user.name,
-            email: user.email,
-            avatar: user.avatar,
-            authProvider: user.authProvider,
-            token: generateToken(user._id),
-            isAdmin: user.isAdmin,
-        });
+        return res.json(formatUserResponse(user, true));
     } catch (error) {
         console.error("Google Auth error:", error);
         return res.status(500).json({ message: error.message || "Google authentication failed" });
@@ -166,14 +172,7 @@ export const getProfile = async (req, res) => {
         const user = await User.findById(req.user._id);
 
         if (user) {
-            res.json({
-                _id: user._id,
-                name: user.name,
-                email: user.email,
-                avatar: user.avatar,
-                authProvider: user.authProvider,
-                isAdmin: user.isAdmin,
-            });
+            res.json(formatUserResponse(user, false));
         } else {
             res.status(404).json({ message: "User not found" });
         }
@@ -195,21 +194,19 @@ export const updateProfile = async (req, res) => {
             if (req.body.avatar) {
                 user.avatar = req.body.avatar;
             }
+            if (req.body.role !== undefined) {
+                user.role = req.body.role;
+            }
+            if (Array.isArray(req.body.interests)) {
+                user.interests = req.body.interests;
+            }
             if (req.body.password) {
                 user.password = req.body.password;
             }
 
             const updatedUser = await user.save();
 
-            res.json({
-                _id: updatedUser._id,
-                name: updatedUser.name,
-                email: updatedUser.email,
-                avatar: updatedUser.avatar,
-                authProvider: updatedUser.authProvider,
-                token: generateToken(updatedUser._id),
-                isAdmin: updatedUser.isAdmin,
-            });
+            res.json(formatUserResponse(updatedUser, true));
         } else {
             res.status(404).json({ message: "User not found" });
         }
