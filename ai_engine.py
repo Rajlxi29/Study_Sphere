@@ -102,7 +102,11 @@ class Quiz(BaseModel):
     questions: List[Question]
     subtopic_quizzes: List[SubtopicQuiz] = []
 
+class FocusedQuiz(BaseModel):
+    questions: List[Question]
+
 quiz_struct_model = model.with_structured_output(Quiz) if model else None
+focused_quiz_struct_model = model.with_structured_output(FocusedQuiz) if model else None
 
 class Flashcard(BaseModel):
     front: str
@@ -253,7 +257,10 @@ def quiznode(state: SubjectState):
     roadmap = state.get("roadmap", {})
     subtopics = [sub.get("subtopic_name", "") for sub in roadmap.get("subtopics", [])]
     if subtopics:
-        dynamic_prompt += "\n\nThe roadmap includes the following subtopics:\n" + "\n".join([f"- {s}" for s in subtopics])
+        dynamic_prompt += (
+            "\n\nThe roadmap includes the following subtopics (use these EXACT subtopic_name values in subtopic_quizzes):\n"
+            + "\n".join([f"- {s}" for s in subtopics])
+        )
 
     sysquery = SystemMessage(content=dynamic_prompt)
     humquery = HumanMessage(content=state["topic"])
@@ -333,4 +340,35 @@ def build_workflow():
     graph.add_edge("quiz", END)
 
     return graph.compile()
+
+
+def generate_focused_quiz(
+    topic: str,
+    subtopic_name: str,
+    previous_score: str | None = None,
+    knowledge_level: str | None = None,
+    goal: str | None = None,
+) -> dict[str, Any]:
+    """Generate a targeted 5-question MCQ quiz for a specific subtopic/concept."""
+    dynamic_prompt = """You are an expert quiz generator.
+Generate a focused 5-question multiple-choice quiz specifically testing the given subtopic within the broader subject.
+For each question:
+- Provide the question text.
+- Provide 4 options.
+- Specify the exact correct answer (must match one of the options).
+- Provide a short explanation of why the answer is correct."""
+
+    if previous_score:
+        dynamic_prompt += f"\n\nContext: The user scored {previous_score} on their previous quiz. "
+        dynamic_prompt += "If under 50%, focus on foundational concepts. If over 80%, generate advanced, challenging questions."
+    if knowledge_level:
+        dynamic_prompt += f"\n- Learner level: {knowledge_level}."
+    if goal:
+        dynamic_prompt += f"\n- Learner goal: {goal}."
+
+    sysquery = SystemMessage(content=dynamic_prompt)
+    humquery = HumanMessage(content=f"Subject: {topic}\nSubtopic to test: {subtopic_name}")
+    runner = focused_quiz_struct_model or _get_model().with_structured_output(FocusedQuiz)
+    response = runner.invoke([sysquery, humquery])
+    return response.model_dump()
 

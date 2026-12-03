@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from ai_engine import build_workflow
+from ai_engine import build_workflow, generate_focused_quiz
 
 project_root = Path(__file__).resolve().parent
 
@@ -53,6 +53,13 @@ app.add_middleware(
 
 class GenerateRequest(BaseModel):
     topic: str
+    previous_score: str | None = None
+    knowledge_level: str | None = None
+    goal: str | None = None
+
+class QuizRequest(BaseModel):
+    topic: str
+    subtopic_name: str
     previous_score: str | None = None
     knowledge_level: str | None = None
     goal: str | None = None
@@ -135,6 +142,43 @@ def generate_roadmap_and_quiz(req: GenerateRequest):
         raise HTTPException(
             status_code=500, detail=f"Model execution error: {str(e)}"
         )
+
+@app.post("/generate-quiz")
+def generate_subtopic_quiz(req: QuizRequest):
+    if not req.topic.strip() or not req.subtopic_name.strip():
+        raise HTTPException(status_code=400, detail="topic and subtopic_name are required.")
+
+    clean_topic = req.topic.strip()
+    clean_sub = req.subtopic_name.strip()
+    score_suffix = f":{req.previous_score}" if req.previous_score else ""
+    kl_suffix = f":{req.knowledge_level}" if req.knowledge_level else ""
+    cache_key = f"learnxyz:quiz:{clean_topic.lower()}:{clean_sub.lower()}{score_suffix}{kl_suffix}"
+
+    try:
+        cached = redis_client.get(cache_key)
+        if cached:
+            print(f"[CACHE] Returning quiz for '{clean_sub}' from Redis cache!")
+            return json.loads(cached)
+    except Exception as e:
+        print(f"[WARNING] Redis quiz cache get error: {e}")
+
+    try:
+        quiz_data = generate_focused_quiz(
+            topic=clean_topic,
+            subtopic_name=clean_sub,
+            previous_score=req.previous_score,
+            knowledge_level=req.knowledge_level,
+            goal=req.goal,
+        )
+        result = {"success": True, "quiz": quiz_data}
+        try:
+            redis_client.setex(cache_key, 86400, json.dumps(result))
+        except Exception as e:
+            print(f"[WARNING] Redis quiz cache set error: {e}")
+        return result
+    except Exception as e:
+        print(f"[ERROR] Subtopic quiz generation error: {e}")
+        raise HTTPException(status_code=500, detail=f"Quiz generation error: {str(e)}")
 
 if __name__ == "__main__":
     import uvicorn

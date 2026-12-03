@@ -29,7 +29,66 @@ function slugify(text) {
     .replace(/--+/g, "-");
 }
 
-// Convert test.ipynb pipeline response into the schema expected by Frontend
+// Helper to normalize LLM quiz questions into Frontend format
+function formatQuizQuestions(rawQuestions = []) {
+  return (rawQuestions || []).map((q, idx) => {
+    const options = Array.isArray(q.options) ? q.options : [];
+    const target = (q.correct_answer || "").trim().toLowerCase();
+    let correctIndex = options.indexOf(q.correct_answer);
+    if (correctIndex < 0 && target) {
+      correctIndex = options.findIndex(
+        (opt) => String(opt).trim().toLowerCase() === target
+      );
+    }
+    return {
+      id: `q-${idx + 1}`,
+      question: q.question,
+      options,
+      correctIndex: correctIndex >= 0 ? correctIndex : 0,
+      correctAnswer: q.correct_answer,
+      explanation: q.explanation || "",
+    };
+  });
+}
+
+// Helper to resolve which quiz corresponds to a roadmap, section node, or subtopic ID
+function resolveTargetQuiz(roadmap, id) {
+  if (!roadmap) return null;
+  if (roadmap.slug === id || (roadmap._id && roadmap._id.toString() === id)) {
+    return { targetQuiz: roadmap.quiz, scope: "roadmap", node: null, sub: null };
+  }
+
+  for (const node of roadmap.nodes || []) {
+    if (node.id === id) {
+      return {
+        targetQuiz: node.quiz && node.quiz.questions?.length ? node.quiz : roadmap.quiz,
+        fallbackQuiz: roadmap.quiz,
+        scope: "node",
+        node,
+        sub: null,
+      };
+    }
+
+    for (const sub of node.subtopics || []) {
+      const matchesSub =
+        sub.id === id || (sub.items || []).some((it) => it.id === id);
+      if (matchesSub) {
+        return {
+          targetQuiz: sub.quiz && sub.quiz.questions?.length ? sub.quiz : null,
+          fallbackQuiz:
+            node.quiz && node.quiz.questions?.length ? node.quiz : roadmap.quiz,
+          scope: "subtopic",
+          node,
+          sub,
+        };
+      }
+    }
+  }
+
+  return { targetQuiz: roadmap.quiz, fallbackQuiz: roadmap.quiz, scope: "roadmap", node: null, sub: null };
+}
+
+// Convert LangGraph pipeline response into the schema expected by Frontend
 function formatNotebookRoadmap(notebookData, requestedTopic) {
   const roadmapRaw = notebookData.roadmap || {};
   const quizRaw = notebookData.quiz || {};
@@ -72,8 +131,8 @@ function formatNotebookRoadmap(notebookData, requestedTopic) {
         difficulty: t.difficulty || "Medium",
         status: "not-started",
         video: {
-          url: t.Links || "",
-          youtubeId: ytId || "rfscVS0vtbw",
+          url: t.Links && t.Links !== "focus on articles" ? t.Links : "",
+          youtubeId: ytId || null,
           title: `${t.name} Tutorial`,
           channel: "LearnXYZ Curated Lecture",
           duration: "18:24",
@@ -96,25 +155,21 @@ function formatNotebookRoadmap(notebookData, requestedTopic) {
 
     totalItemsCount += 1;
 
-    const stQuiz = (quizRaw.subtopic_quizzes || []).find(sq => sq.subtopic_name === sub.subtopic_name);
+    const subNorm = (sub.subtopic_name || "").trim().toLowerCase();
+    const stQuizList = quizRaw.subtopic_quizzes || [];
+    const stQuiz =
+      stQuizList.find(
+        (sq) => (sq.subtopic_name || "").trim().toLowerCase() === subNorm
+      ) || stQuizList[sIdx];
+
     let nodeQuiz = null;
-    if (stQuiz && stQuiz.questions) {
+    if (stQuiz && stQuiz.questions && stQuiz.questions.length > 0) {
       nodeQuiz = {
         id: `${nodeId}-quiz`,
         title: `${sub.subtopic_name} Quiz`,
         topicId: nodeId,
         timePerQuestion: 30,
-        questions: stQuiz.questions.map((q, idx) => {
-          const correctIndex = q.options ? q.options.indexOf(q.correct_answer) : 0;
-          return {
-            id: `q-${idx + 1}`,
-            question: q.question,
-            options: q.options || [],
-            correctIndex: correctIndex >= 0 ? correctIndex : 0,
-            correctAnswer: q.correct_answer,
-            explanation: q.explanation || "",
-          };
-        })
+        questions: formatQuizQuestions(stQuiz.questions),
       };
     }
 
@@ -131,18 +186,7 @@ function formatNotebookRoadmap(notebookData, requestedTopic) {
   });
 
   // Convert quiz questions to Frontend format
-  const rawQuestions = quizRaw.questions || [];
-  const questions = rawQuestions.map((q, idx) => {
-    const correctIndex = q.options ? q.options.indexOf(q.correct_answer) : 0;
-    return {
-      id: `q-${idx + 1}`,
-      question: q.question,
-      options: q.options || [],
-      correctIndex: correctIndex >= 0 ? correctIndex : 0,
-      correctAnswer: q.correct_answer,
-      explanation: q.explanation || "",
-    };
-  });
+  const questions = formatQuizQuestions(quizRaw.questions || []);
 
   const quiz = {
     id: `${slug}-quiz`,
@@ -168,13 +212,14 @@ function formatNotebookRoadmap(notebookData, requestedTopic) {
 
 const FASTAPI_URL = process.env.FASTAPI_URL || "http://127.0.0.1:8000";
 
-// Call the FastAPI service running test.ipynb's LangGraph pipeline
-async function fetchRoadmapFromFastAPI(topic) {
+// Call the FastAPI service running LangGraph pipeline
+async function fetchRoadmapFromFastAPI(payload) {
+  const body = typeof payload === "string" ? { topic: payload } : payload;
   try {
     const response = await fetch(`${FASTAPI_URL}/generate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ topic }),
+      body: JSON.stringify(body),
     });
 
     if (!response.ok) {
@@ -187,10 +232,26 @@ async function fetchRoadmapFromFastAPI(topic) {
   } catch (err) {
     if (err.cause?.code === "ECONNREFUSED" || err.message.includes("fetch failed")) {
       throw new Error(
-        `FastAPI service is not running on ${FASTAPI_URL}. Start it by running: python fastapi_app.py`
+        `FastAPI service is not running on ${FASTAPI_URL}. Run 'npm run fastapi' inside Backend/ or 'python fastapi_app.py'.`
       );
     }
     throw err;
+  }
+}
+
+// Generate a targeted quiz for a specific subtopic via FastAPI (non-fatal if offline)
+async function fetchFocusedQuizFromFastAPI(payload) {
+  try {
+    const response = await fetch(`${FASTAPI_URL}/generate-quiz`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data?.quiz || null;
+  } catch {
+    return null;
   }
 }
 
@@ -440,23 +501,57 @@ export const getRoadmapQuiz = async (req, res) => {
         { slug: id },
         { "nodes.id": id },
         { "nodes.subtopics.id": id },
+        { "nodes.subtopics.items.id": id },
       ],
-    }).lean();
+    });
 
     if (!roadmap) {
       return res.status(404).json({ message: "Quiz not found for this roadmap." });
     }
 
-    let targetQuiz = roadmap.quiz;
-    if (roadmap.slug !== id && (!roadmap._id || roadmap._id.toString() !== id)) {
-      // Find the specific node or subtopic that matches id
-      const node = roadmap.nodes.find(n => n.id === id || (n.subtopics && n.subtopics.some(s => s.id === id)));
-      if (node && node.quiz) {
-        targetQuiz = node.quiz;
+    const resolved = resolveTargetQuiz(roadmap, id);
+    let targetQuiz = resolved?.targetQuiz;
+
+    // If a specific subtopic was requested and doesn't yet have its own dedicated quiz,
+    // generate one on demand via FastAPI (using user's latest quiz score if available)
+    if (resolved?.scope === "subtopic" && resolved.sub && !targetQuiz) {
+      let prevScoreStr = null;
+      if (req.user) {
+        const progress = await Progress.findOne({
+          userId: req.user._id,
+          roadmapId: roadmap._id,
+        }).lean();
+        const scores = progress?.quizScores || [];
+        if (scores.length > 0) {
+          prevScoreStr = `${scores[scores.length - 1].score}%`;
+        }
+      }
+
+      const generated = await fetchFocusedQuizFromFastAPI({
+        topic: roadmap.title,
+        subtopic_name: resolved.sub.title,
+        previous_score: prevScoreStr,
+      });
+
+      if (generated && Array.isArray(generated.questions) && generated.questions.length > 0) {
+        targetQuiz = {
+          id: `${resolved.sub.id}-quiz`,
+          title: `${resolved.sub.title} Quiz`,
+          topicId: resolved.sub.id,
+          timePerQuestion: 30,
+          questions: formatQuizQuestions(generated.questions),
+        };
+        resolved.sub.quiz = targetQuiz;
+        roadmap.markModified("nodes");
+        await roadmap.save();
       }
     }
 
     if (!targetQuiz) {
+      targetQuiz = resolved?.fallbackQuiz || roadmap.quiz;
+    }
+
+    if (!targetQuiz || !targetQuiz.questions) {
       return res.status(404).json({ message: "Quiz not found." });
     }
 
@@ -478,22 +573,18 @@ export const submitQuiz = async (req, res) => {
         { slug: id },
         { "nodes.id": id },
         { "nodes.subtopics.id": id },
+        { "nodes.subtopics.items.id": id },
       ],
     });
 
     if (!roadmap) {
       return res.status(404).json({ message: "Quiz not found." });
     }
-    
-    let targetQuiz = roadmap.quiz;
-    if (roadmap.slug !== id && (!roadmap._id || roadmap._id.toString() !== id)) {
-      const node = roadmap.nodes.find(n => n.id === id || (n.subtopics && n.subtopics.some(s => s.id === id)));
-      if (node && node.quiz) {
-        targetQuiz = node.quiz;
-      }
-    }
 
-    if (!targetQuiz || !targetQuiz.questions) {
+    const resolved = resolveTargetQuiz(roadmap, id);
+    const targetQuiz = resolved?.targetQuiz || resolved?.fallbackQuiz || roadmap.quiz;
+
+    if (!targetQuiz || !targetQuiz.questions || targetQuiz.questions.length === 0) {
       return res.status(404).json({ message: "Quiz not found." });
     }
 
@@ -525,7 +616,7 @@ export const submitQuiz = async (req, res) => {
       }
 
       progress.quizScores.push({
-        quizId: roadmap.quiz.id || `${roadmap.slug}-quiz`,
+        quizId: targetQuiz.id || id || `${roadmap.slug}-quiz`,
         score,
         correctCount,
         totalQuestions: questions.length,
@@ -554,7 +645,7 @@ export const submitQuiz = async (req, res) => {
       correctCount,
       totalQuestions: questions.length,
       passed,
-      quiz: roadmap.quiz,
+      quiz: targetQuiz,
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
