@@ -12,7 +12,8 @@ import {
   Sparkles,
   Award,
   Clock,
-  Play
+  Play,
+  Layers
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import Navbar from '../components/Navbar';
@@ -210,6 +211,18 @@ export default function RoadmapView() {
               <span className="rm-stat-tag">
                 <Clock size={13} /> {roadmap.estimatedHours} Hours Total
               </span>
+              <Link
+                to={`/flashcards/${roadmap.slug || roadmap._id || id}`}
+                className="btn btn-secondary btn-sm"
+              >
+                <Layers size={13} /> Flashcards
+              </Link>
+              <Link
+                to={`/quiz/${roadmap.slug || roadmap._id || id}`}
+                className="btn btn-primary btn-sm"
+              >
+                <Award size={13} /> Mastery Quiz
+              </Link>
             </div>
           </div>
 

@@ -1,0 +1,105 @@
+.flashcards-page {
+  padding: var(--space-8) 0 var(--space-16);
+  min-height: calc(100vh - 140px);
+}
+
+.fc-header {
+  margin-bottom: var(--space-6);
+}
+
+.fc-title-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-top: var(--space-3);
+}
+
+.fc-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--primary-light);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  margin-bottom: var(--space-1);
+}
+
+.fc-title {
+  font-size: var(--text-2xl);
+  margin: 0;
+}
+
+.fc-progress-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  margin-bottom: var(--space-5);
+}
+
+.fc-card {
+  min-height: 280px;
+  padding: var(--space-8);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.fc-card:hover {
+  border-color: var(--primary);
+  transform: translateY(-2px);
+}
+
+.fc-card.flipped {
+  border-color: var(--success);
+  background: rgba(52, 211, 153, 0.04);
+}
+
+.fc-card-badge {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--text-3);
+}
+
+.fc-card.flipped .fc-card-badge {
+  color: var(--success);
+}
+
+.fc-card-content {
+  font-size: var(--text-xl);
+  line-height: 1.5;
+  color: var(--text-1);
+  max-width: 560px;
+  margin: var(--space-6) 0;
+}
+
+.fc-card-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+
+.fc-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: var(--space-6);
+}
+
+.fc-empty {
+  padding: var(--space-8);
+  text-align: center;
+  color: var(--text-2);
+}

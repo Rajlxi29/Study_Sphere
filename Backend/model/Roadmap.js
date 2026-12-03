@@ -50,6 +50,10 @@ const roadmapSchema = new mongoose.Schema(
       type: Object,
       default: { questions: [] },
     },
+    flashcards: {
+      type: Object,
+      default: { cards: [] },
+    },
     rawResponse: {
       type: Object,
       default: null,

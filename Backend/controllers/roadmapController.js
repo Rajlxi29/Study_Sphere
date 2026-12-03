@@ -196,6 +196,19 @@ function formatNotebookRoadmap(notebookData, requestedTopic) {
     questions,
   };
 
+  const rawCards =
+    notebookData.flashcards?.cards ||
+    (Array.isArray(notebookData.flashcards) ? notebookData.flashcards : []);
+  const flashcards = {
+    id: `${slug}-flashcards`,
+    title: `${title} Flashcards`,
+    cards: rawCards.map((c, idx) => ({
+      id: `fc-${idx + 1}`,
+      front: c.front || "",
+      back: c.back || "",
+    })),
+  };
+
   return {
     slug,
     title,
@@ -206,6 +219,7 @@ function formatNotebookRoadmap(notebookData, requestedTopic) {
     totalTopics: totalItemsCount,
     nodes,
     quiz,
+    flashcards,
     rawResponse: notebookData,
   };
 }
@@ -556,6 +570,49 @@ export const getRoadmapQuiz = async (req, res) => {
     }
 
     res.status(200).json(targetQuiz);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// GET /api/roadmaps/:id/flashcards
+export const getRoadmapFlashcards = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const roadmap = await Roadmap.findOne({
+      $or: [
+        { _id: id.match(/^[0-9a-fA-F]{24}$/) ? id : null },
+        { slug: id },
+        { "nodes.id": id },
+        { "nodes.subtopics.id": id },
+      ],
+    }).lean();
+
+    if (!roadmap) {
+      return res.status(404).json({ message: "Roadmap not found." });
+    }
+
+    const storedCards = roadmap.flashcards?.cards;
+    const rawCards = roadmap.rawResponse?.flashcards?.cards;
+    const sourceCards =
+      Array.isArray(storedCards) && storedCards.length > 0
+        ? storedCards
+        : Array.isArray(rawCards)
+        ? rawCards
+        : [];
+
+    const cards = sourceCards.map((c, idx) => ({
+      id: c.id || `fc-${idx + 1}`,
+      front: c.front || "",
+      back: c.back || "",
+    }));
+
+    res.status(200).json({
+      id: roadmap.flashcards?.id || `${roadmap.slug}-flashcards`,
+      title: roadmap.flashcards?.title || `${roadmap.title} Flashcards`,
+      roadmapSlug: roadmap.slug,
+      cards,
+    });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
