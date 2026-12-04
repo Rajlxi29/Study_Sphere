@@ -18,7 +18,7 @@ export default function Signup() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [form, setForm] = useState({
-    email: '', password: '', name: '', interests: [],
+    email: '', password: '', name: '', role: '', interests: [],
   });
 
   const toggleInterest = (i) => {
@@ -190,7 +190,12 @@ export default function Signup() {
                 </div>
                 <div className="form-group">
                   <label className="label" htmlFor="signup-role">I am a...</label>
-                  <select id="signup-role" className="input">
+                  <select
+                    id="signup-role"
+                    className="input"
+                    value={form.role}
+                    onChange={e => setForm(f => ({ ...f, role: e.target.value }))}
+                  >
                     <option value="">Select your role</option>
                     <option>Student</option>
                     <option>Self-taught developer</option>

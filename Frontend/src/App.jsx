@@ -10,6 +10,7 @@ import UploadSyllabus from './pages/UploadSyllabus';
 import RoadmapView from './pages/RoadmapView';
 import TopicDetail from './pages/TopicDetail';
 import QuizPage from './pages/QuizPage';
+import FlashcardsPage from './pages/FlashcardsPage';
 import Profile from './pages/Profile';
 
 function ProtectedRoute({ children }) {
@@ -33,6 +34,7 @@ function AppRoutes() {
       <Route path="/roadmap/:id" element={<ProtectedRoute><RoadmapView /></ProtectedRoute>} />
       <Route path="/topic/:id" element={<ProtectedRoute><TopicDetail /></ProtectedRoute>} />
       <Route path="/quiz/:id" element={<ProtectedRoute><QuizPage /></ProtectedRoute>} />
+      <Route path="/flashcards/:id" element={<ProtectedRoute><FlashcardsPage /></ProtectedRoute>} />
       <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

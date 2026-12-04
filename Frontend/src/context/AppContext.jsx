@@ -74,20 +74,7 @@ const initialState = {
   user: savedUser ? { ...defaultUser, ...savedUser } : defaultUser,
   isAuthenticated: hasToken,
   roadmaps: initialRoadmaps,
-  topicProgress: {
-    'html-basics': 'completed', 'css-basics': 'completed',
-    'flexbox': 'completed', 'responsive': 'completed',
-    'js-vars': 'completed', 'js-functions': 'completed',
-    'js-async': 'in-progress',
-    'react-basics': 'in-progress',
-    'math-foundations': 'completed',
-    'linear-algebra': 'completed', 'calculus': 'completed',
-    'probability': 'in-progress',
-    'numpy': 'completed',
-    'matplotlib': 'in-progress',
-    'array-basics': 'completed', 'two-pointer': 'completed', 'sliding-window': 'completed',
-    'll-basics': 'completed', 'll-ops': 'in-progress',
-  },
+  topicProgress: {},
   uploadedSyllabi: initialUploadedSyllabi,
   quizResults: [],
 };
@@ -198,6 +185,8 @@ function reducer(state, action) {
     }
     case 'SAVE_QUIZ_RESULT':
       return { ...state, quizResults: [action.payload, ...state.quizResults] };
+    case 'SET_QUIZ_RESULTS':
+      return { ...state, quizResults: Array.isArray(action.payload) ? action.payload : [] };
     default:
       return state;
   }
@@ -231,6 +220,9 @@ export function AppProvider({ children }) {
           }
           if (res.data.user) {
             dispatch({ type: 'SET_USER_DATA', payload: res.data.user });
+          }
+          if (Array.isArray(res.data.quizResults)) {
+            dispatch({ type: 'SET_QUIZ_RESULTS', payload: res.data.quizResults });
           }
         }
       }

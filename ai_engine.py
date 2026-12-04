@@ -1,6 +1,13 @@
 import os
+import io
 import time
+import base64
+import hashlib
+import zipfile
+import subprocess
+import tempfile
 import threading
+import xml.etree.ElementTree as ET
 import concurrent.futures
 from typing import TypedDict, List, Literal, Any
 from dotenv import load_dotenv
@@ -18,24 +25,35 @@ project_root = Path(__file__).resolve().parent
 load_dotenv(project_root / ".env")
 load_dotenv(project_root / "Backend" / ".env")
 
-# Initialize Clients
-_GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-_MODEL_FALLBACK_CHAIN = [
-   "gemini-3.5-flash-lite"
+# Initialize Clients safely (lazy fallback if API keys are missing)
+PRIMARY_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+FALLBACK_GEMINI_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite").split(",")
+    if m.strip()
 ]
+_model_cache: dict[str, ChatGoogleGenerativeAI] = {}
 
-def _make_model(model_name: str) -> ChatGoogleGenerativeAI:
-    return ChatGoogleGenerativeAI(
-        model=model_name,
-        api_key=_GEMINI_API_KEY,
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+if GEMINI_API_KEY:
+    model = ChatGoogleGenerativeAI(
+        model=PRIMARY_GEMINI_MODEL,
+        api_key=GEMINI_API_KEY,
         temperature=0,
         timeout=90,
         max_retries=0,
     )
+    _model_cache[PRIMARY_GEMINI_MODEL] = model
+else:
+    model = None
+    print("[WARNING] GEMINI_API_KEY is not set. Roadmap and quiz generation will fail until configured.")
 
-model = _make_model(_MODEL_FALLBACK_CHAIN[0])
-
-tavily_client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+if TAVILY_API_KEY:
+    tavily_client = TavilyClient(api_key=TAVILY_API_KEY)
+else:
+    tavily_client = None
+    print("[WARNING] TAVILY_API_KEY is not set. Article search will return empty lists.")
 
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
 _yt_thread_local = threading.local()
@@ -54,11 +72,12 @@ def _get_yt_session() -> requests.Session:
 # STATE & MODELS
 # ==========================================
 
-class SubjectState(TypedDict):
+class SubjectState(TypedDict, total=False):
     topic: str
-    previous_score: str
-    knowledge_level: str
-    goal: str
+    previous_score: str | None
+    knowledge_level: str | None
+    goal: str | None
+    syllabus_text: str | None
     roadmap: dict[str, Any]
     quiz: dict[str, Any]
     flashcards: dict[str, Any]
@@ -81,64 +100,96 @@ class MindMap(BaseModel):
     definition: str
     subtopics: List[Subtopic]
 
-# ==========================================
-# RETRY + FALLBACK HELPER
-# ==========================================
+def _get_model(model_name: str | None = None):
+    global model
+    target = model_name or PRIMARY_GEMINI_MODEL
+    if target in _model_cache:
+        return _model_cache[target]
 
-def _is_overload_error(e: Exception) -> bool:
-    msg = str(e)
-    lower = msg.lower()
-    return (
-        "503" in msg
-        or "504" in msg
-        or "UNAVAILABLE" in msg
-        or "DEADLINE_EXCEEDED" in msg
-        or "high demand" in lower
-        or "timed out" in lower
-        or "timeout" in lower
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        raise RuntimeError("GEMINI_API_KEY is not configured in environment variables.")
+
+    instance = ChatGoogleGenerativeAI(
+        model=target,
+        api_key=key,
+        temperature=0,
+        timeout=90,
+        max_retries=0,
     )
+    _model_cache[target] = instance
+    if target == PRIMARY_GEMINI_MODEL and model is None:
+        model = instance
+    return instance
 
-def _is_skip_immediately_error(e: Exception) -> bool:
-    """Quota exhausted (429) or deprecated/missing model (404) — skip to next model immediately."""
-    msg = str(e)
-    lower = msg.lower()
-    return (
-        "429" in msg
-        or "RESOURCE_EXHAUSTED" in msg
-        or "quota" in lower
-        or "404" in msg
-        or "NOT_FOUND" in msg
+
+def _is_transient_or_unavailable_model_error(err: Exception) -> tuple[bool, bool]:
+    """Return (is_transient_503_429_timeout, is_model_not_found)."""
+    msg = str(err).lower()
+    is_transient = any(
+        tok in msg
+        for tok in (
+            "503",
+            "504",
+            "unavailable",
+            "deadline_exceeded",
+            "high demand",
+            "overloaded",
+            "timed out",
+            "timeout",
+            "429",
+            "resource_exhausted",
+            "quota",
+            "rate limit",
+        )
     )
+    is_not_found = any(tok in msg for tok in ("404", "not_found", "not found", "is not supported"))
+    return is_transient, is_not_found
 
-def invoke_with_retry(schema_cls, query, retries: int = 1, delay: float = 4.0):
-    """
-    Invoke a structured-output model across _MODEL_FALLBACK_CHAIN.
-    Uses 1 attempt per model by default to conserve free-tier quota and
-    fall back immediately on 429/404/503/timeout errors.
-    """
-    for model_name in _MODEL_FALLBACK_CHAIN:
-        chain = _make_model(model_name).with_structured_output(schema_cls)
-        for attempt in range(1, retries + 1):
+
+def invoke_structured_with_retry(schema, messages, max_retries: int = 2):
+    """Invoke structured output LLM with exponential backoff on 503/429/timeout and model fallbacks."""
+    candidates: list[str] = []
+    for name in [PRIMARY_GEMINI_MODEL, *FALLBACK_GEMINI_MODELS]:
+        if name and name not in candidates:
+            candidates.append(name)
+
+    last_error: Exception | None = None
+    for idx, model_name in enumerate(candidates):
+        llm = _get_model(model_name)
+        runner = llm.with_structured_output(schema)
+
+        for attempt in range(max_retries + 1):
             try:
-                print(f"[MODEL] Trying {model_name} (attempt {attempt}/{retries})...")
-                return chain.invoke(query)
-            except Exception as e:
-                if _is_skip_immediately_error(e):
-                    print(f"[WARN] {model_name} unavailable ({type(e).__name__}: {e}) — skipping to next model...")
-                    break
-                elif _is_overload_error(e):
-                    if attempt < retries:
-                        wait = delay * attempt
-                        print(f"[WARN] {model_name} transient error ({type(e).__name__}: {e}) — retrying in {wait:.0f}s...")
-                        time.sleep(wait)
-                    else:
-                        print(f"[WARN] {model_name} still unavailable ({e}), trying next model...")
-                else:
-                    print(f"[ERROR] Generation error: {e}")
-                    raise
-    raise RuntimeError("All models in fallback chain are unavailable. Try again later.")
+                print(f"[MODEL] Trying {model_name} (attempt {attempt + 1}/{max_retries + 1})...")
+                return runner.invoke(messages)
+            except Exception as exc:
+                last_error = exc
+                is_transient, is_not_found = _is_transient_or_unavailable_model_error(exc)
 
-# (struct_model, quiz_struct_model, flashcard_struct_model are now built inside invoke_with_retry per call)
+                if is_not_found:
+                    print(f"[WARNING] Model '{model_name}' unavailable/not found, trying next fallback...")
+                    break
+
+                if is_transient and attempt < max_retries:
+                    delay = 1.0 * (2 ** attempt)
+                    print(
+                        f"[WARNING] Model '{model_name}' returned transient error (attempt {attempt + 1}/{max_retries + 1}): {exc}. Retrying in {delay:.1f}s..."
+                    )
+                    time.sleep(delay)
+                    continue
+
+                if is_transient and idx < len(candidates) - 1:
+                    print(
+                        f"[WARNING] Model '{model_name}' overloaded after retries. Falling back to '{candidates[idx + 1]}'..."
+                    )
+                    break
+
+                raise
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("No Gemini models configured.")
 
 class Question(BaseModel):
     question: str
@@ -146,7 +197,15 @@ class Question(BaseModel):
     correct_answer: str
     explanation: str
 
+class SubtopicQuiz(BaseModel):
+    subtopic_name: str
+    questions: List[Question]
+
 class Quiz(BaseModel):
+    questions: List[Question]
+    subtopic_quizzes: List[SubtopicQuiz] = []
+
+class FocusedQuiz(BaseModel):
     questions: List[Question]
 
 class Flashcard(BaseModel):
@@ -160,7 +219,6 @@ class LearningBundle(BaseModel):
     roadmap: MindMap
     quiz: Quiz
     flashcards: FlashcardDeck
-
 
 # ==========================================
 # PROMPTS
@@ -176,7 +234,8 @@ Generate a complete learning bundle (roadmap, quiz, and flashcards) for the topi
    - Avoid duplicate topics; include prerequisites before dependent topics.
 
 2. QUIZ:
-   - Generate exactly 5 multiple-choice questions by default (or the exact number specified by the user).
+   - Generate 5 general multiple-choice questions for the overall topic in `questions`.
+   - Additionally, in `subtopic_quizzes`, generate 3 specific questions for EACH subtopic in the roadmap (use the exact `subtopic_name`).
    - Each question must have `question`, 4 `options`, `correct_answer` (matching one of the options exactly), and a short `explanation`.
 
 3. FLASHCARDS:
@@ -188,6 +247,8 @@ Generate a complete learning bundle (roadmap, quiz, and flashcards) for the topi
 # ==========================================
 
 def search_articles(query: str, max_results: int = 3) -> List[str]:
+    if not tavily_client:
+        return []
     try:
         response = tavily_client.search(
             query=f"{query} tutorial explanation",
@@ -238,8 +299,9 @@ def generate_bundle_node(state: SubjectState):
     k_level = state.get("knowledge_level")
     goal = state.get("goal")
     prev_score_str = state.get("previous_score")
+    syllabus_text = state.get("syllabus_text")
 
-    if k_level or goal or prev_score_str:
+    if k_level or goal or prev_score_str or syllabus_text:
         dynamic_prompt += "\n\nAdditional Context:\n"
         if k_level:
             dynamic_prompt += f"- The user's current knowledge level is: {k_level}. Tailor the depth of the roadmap accordingly.\n"
@@ -250,9 +312,16 @@ def generate_bundle_node(state: SubjectState):
                 f"- The user scored {prev_score_str} on their previous quiz for this topic. "
                 "If under 50%, make the quiz foundational; if over 80%, make the quiz advanced.\n"
             )
+        if syllabus_text:
+            trimmed = syllabus_text.strip()[:12000]
+            dynamic_prompt += (
+                "- Use the following uploaded syllabus content as the primary curriculum outline "
+                "(preserve its units, topics, and logical sequence):\n"
+                f"---\n{trimmed}\n---\n"
+            )
 
     query = [SystemMessage(content=dynamic_prompt), HumanMessage(content=state["topic"])]
-    bundle = invoke_with_retry(LearningBundle, query).model_dump()
+    bundle = invoke_structured_with_retry(LearningBundle, query).model_dump()
     return {
         "roadmap": bundle["roadmap"],
         "quiz": bundle["quiz"],
@@ -314,4 +383,103 @@ def build_workflow():
     graph.add_edge("article", END)
 
     return graph.compile()
+
+
+def generate_focused_quiz(
+    topic: str,
+    subtopic_name: str,
+    previous_score: str | None = None,
+    knowledge_level: str | None = None,
+    goal: str | None = None,
+) -> dict[str, Any]:
+    """Generate a targeted 5-question MCQ quiz for a specific subtopic/concept."""
+    dynamic_prompt = """You are an expert quiz generator.
+Generate a focused 5-question multiple-choice quiz specifically testing the given subtopic within the broader subject.
+For each question:
+- Provide the question text.
+- Provide 4 options.
+- Specify the exact correct answer (must match one of the options).
+- Provide a short explanation of why the answer is correct."""
+
+    if previous_score:
+        dynamic_prompt += f"\n\nContext: The user scored {previous_score} on their previous quiz. "
+        dynamic_prompt += "If under 50%, focus on foundational concepts. If over 80%, generate advanced, challenging questions."
+    if knowledge_level:
+        dynamic_prompt += f"\n- Learner level: {knowledge_level}."
+    if goal:
+        dynamic_prompt += f"\n- Learner goal: {goal}."
+
+    sysquery = SystemMessage(content=dynamic_prompt)
+    humquery = HumanMessage(content=f"Subject: {topic}\nSubtopic to test: {subtopic_name}")
+    response = invoke_structured_with_retry(FocusedQuiz, [sysquery, humquery])
+    return response.model_dump()
+
+
+def extract_syllabus_text(file_name: str, file_content_base64: str) -> str:
+    """Extract plain text from uploaded TXT, DOCX, or PDF bytes encoded as base64."""
+    raw_bytes = base64.b64decode(file_content_base64)
+    ext = Path(file_name or "").suffix.lower()
+
+    if ext in (".txt", ".md", ".csv", ""):
+        for enc in ("utf-8", "utf-16", "latin-1"):
+            try:
+                return raw_bytes.decode(enc).strip()
+            except UnicodeDecodeError:
+                continue
+        raise ValueError("Unable to decode text file.")
+
+    if ext == ".docx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            paragraphs = []
+            for p in root.iter():
+                if p.tag.endswith("}p"):
+                    texts = [t.text for t in p.iter() if t.tag.endswith("}t") and t.text]
+                    if texts:
+                        paragraphs.append("".join(texts))
+            return "\n".join(paragraphs).strip()
+        except Exception as e:
+            raise ValueError(f"Failed to parse DOCX file: {e}") from e
+
+    if ext == ".pdf":
+        # 1. Try pypdf if installed
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(raw_bytes))
+            pages = [page.extract_text() or "" for page in reader.pages]
+            text = "\n".join(pages).strip()
+            if text:
+                return text
+        except ImportError:
+            pass
+        except Exception as e:
+            raise ValueError(f"Failed to parse PDF file: {e}") from e
+
+        # 2. Cross-platform fallback to poppler pdftotext CLI if available
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                tmp.write(raw_bytes)
+                tmp_path = tmp.name
+            try:
+                res = subprocess.run(
+                    ["pdftotext", tmp_path, "-"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip()
+            finally:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+        except FileNotFoundError:
+            raise ValueError("PDF parsing requires 'pypdf'. Install it with: pip install pypdf")
+        except Exception as e:
+            raise ValueError(f"Failed to extract PDF text: {e}") from e
+
+        raise ValueError("Could not extract readable text from the PDF file.")
+
+    raise ValueError(f"Unsupported syllabus file type: {ext or 'unknown'}")
 

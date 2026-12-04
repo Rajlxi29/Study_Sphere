@@ -5,6 +5,7 @@ import {
   getRoadmapById,
   updateProgress,
   getRoadmapQuiz,
+  getRoadmapFlashcards,
   submitQuiz,
   getDashboardSummary,
   deleteRoadmap,
@@ -20,6 +21,7 @@ router.get("/:id", optionalAuth, getRoadmapById);
 router.delete("/:id", optionalAuth, deleteRoadmap);
 router.patch("/:id/progress", protect, updateProgress);
 router.get("/:id/quiz", optionalAuth, getRoadmapQuiz);
+router.get("/:id/flashcards", optionalAuth, getRoadmapFlashcards);
 router.post("/:id/quiz/submit", optionalAuth, submitQuiz);
 
 export default router;

@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, Clock, CheckCircle2, XCircle, ArrowRight, RotateCcw, Trophy } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import Navbar from '../components/Navbar';
+import API from '../api/axios';
 import './QuizPage.css';
 
 function ResultsScreen({ quiz, answers, onRetry, onContinue }) {
@@ -54,62 +55,104 @@ function ResultsScreen({ quiz, answers, onRetry, onContinue }) {
   );
 }
 
-import API from '../api/axios';
-
 export default function QuizPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const { state, dispatch, fetchDashboardData } = useApp();
 
-  const resolveRoadmap = (targetId) => {
+  const resolveRoadmap = useCallback((targetId) => {
     let rm = (state.roadmaps || []).find(r => r.slug === targetId || r.id === targetId || r._id === targetId);
     if (!rm) {
       rm = (state.roadmaps || []).find(r =>
-        (r.nodes || []).some(n => n.id === targetId || (n.subtopics || []).some(s => s.id === targetId))
+        (r.nodes || []).some(
+          n =>
+            n.id === targetId ||
+            (n.subtopics || []).some(
+              s => s.id === targetId || (s.items || []).some(it => it.id === targetId)
+            )
+        )
       );
     }
     return rm;
-  };
+  }, [state.roadmaps]);
+
+  const resolveInitialQuiz = useCallback((targetId) => {
+    const rm = resolveRoadmap(targetId);
+    if (!rm) return null;
+    if (rm.slug === targetId || rm.id === targetId || rm._id === targetId) {
+      return rm.quiz?.questions?.length ? rm.quiz : null;
+    }
+    for (const node of rm.nodes || []) {
+      if (node.id === targetId && node.quiz?.questions?.length) {
+        return node.quiz;
+      }
+      for (const sub of node.subtopics || []) {
+        const matches = sub.id === targetId || (sub.items || []).some(it => it.id === targetId);
+        if (matches) {
+          if (sub.quiz?.questions?.length) return sub.quiz;
+          if (node.quiz?.questions?.length) return node.quiz;
+        }
+      }
+    }
+    return rm.quiz?.questions?.length ? rm.quiz : null;
+  }, [resolveRoadmap]);
 
   const [quiz, setQuiz] = useState(() => {
-    const rm = resolveRoadmap(id);
-    return rm?.quiz?.questions?.length > 0
-      ? rm.quiz
-      : { id: 'loading', title: 'Loading quiz...', timePerQuestion: 30, questions: [] };
+    return resolveInitialQuiz(id) || { id: 'loading', title: 'Loading quiz...', timePerQuestion: 30, questions: [] };
   });
+  const [loading, setLoading] = useState(() => !resolveInitialQuiz(id));
+  const [error, setError] = useState('');
 
   const [phase, setPhase] = useState('quiz'); // 'quiz' | 'results'
   const [current, setCurrent] = useState(0);
-  const [answers, setAnswers] = useState(new Array(quiz.questions.length).fill(null));
+  const [answers, setAnswers] = useState(() => new Array(quiz.questions.length).fill(null));
   const [selected, setSelected] = useState(null);
   const [timeLeft, setTimeLeft] = useState(quiz.timePerQuestion || 30);
   const [showFeedback, setShowFeedback] = useState(false);
   const timerRef = useRef(null);
 
-  // Fetch quiz from backend if available
+  // Fetch specific quiz for this roadmap / section / subtopic ID from backend
   useEffect(() => {
+    let active = true;
     const fetchQuiz = async () => {
+      setError('');
+      setPhase('quiz');
+      setCurrent(0);
+      setSelected(null);
+      setShowFeedback(false);
+      const localQuiz = resolveInitialQuiz(id);
+      if (!localQuiz) setLoading(true);
       try {
-        const rm = resolveRoadmap(id);
-        const targetId = rm?.slug || rm?._id || id;
-        const res = await API.get(`/roadmaps/${targetId}/quiz`);
-        if (res.data && res.data.questions && res.data.questions.length > 0) {
+        const res = await API.get(`/roadmaps/${encodeURIComponent(id)}/quiz`);
+        if (active && res.data && Array.isArray(res.data.questions) && res.data.questions.length > 0) {
           setQuiz(res.data);
           setAnswers(new Array(res.data.questions.length).fill(null));
           setTimeLeft(res.data.timePerQuestion || 30);
+        } else if (active && !localQuiz) {
+          setError('No quiz questions available for this topic yet.');
         }
       } catch (err) {
-        // Keep fallback quiz
+        if (active && !localQuiz) {
+          setError(err.response?.data?.message || 'Unable to load quiz.');
+        }
+      } finally {
+        if (active) setLoading(false);
       }
     };
     fetchQuiz();
-  }, [id, state.roadmaps]);
+    return () => { active = false; };
+  }, [id, resolveInitialQuiz]);
 
   const q = quiz.questions[current] || quiz.questions[0];
-  const isLastQuestion = current === quiz.questions.length - 1;
+  const isLastQuestion = quiz.questions.length > 0 && current === quiz.questions.length - 1;
+
+  const handleTimeUp = useCallback(() => {
+    setShowFeedback(true);
+    clearInterval(timerRef.current);
+  }, []);
 
   useEffect(() => {
-    if (phase !== 'quiz' || showFeedback) return;
+    if (phase !== 'quiz' || showFeedback || quiz.questions.length === 0) return;
     setTimeLeft(quiz.timePerQuestion || 30);
     timerRef.current = setInterval(() => {
       setTimeLeft(t => {
@@ -122,12 +165,7 @@ export default function QuizPage() {
       });
     }, 1000);
     return () => clearInterval(timerRef.current);
-  }, [current, phase, showFeedback]);
-
-  const handleTimeUp = () => {
-    setShowFeedback(true);
-    clearInterval(timerRef.current);
-  };
+  }, [current, phase, showFeedback, quiz.questions.length, quiz.timePerQuestion, handleTimeUp]);
 
   const handleSelect = (optIdx) => {
     if (showFeedback || selected !== null) return;
@@ -173,8 +211,31 @@ export default function QuizPage() {
     setShowFeedback(false);
   };
 
-  const timePct = (timeLeft / quiz.timePerQuestion) * 100;
-  const progressPct = ((current + (showFeedback ? 1 : 0)) / quiz.questions.length) * 100;
+  const timePct = quiz.timePerQuestion ? (timeLeft / quiz.timePerQuestion) * 100 : 0;
+  const progressPct = quiz.questions.length > 0
+    ? ((current + (showFeedback ? 1 : 0)) / quiz.questions.length) * 100
+    : 0;
+
+  if (loading || !q) {
+    return (
+      <div className="page-layout">
+        <Navbar />
+        <main className="quiz-page animate-in">
+          <div className="container container-sm">
+            <div className="quiz-header">
+              <button className="rm-back" onClick={() => navigate(-1)}>
+                <ArrowLeft size={15} /> Back
+              </button>
+              <h1 className="quiz-title font-display">{quiz.title || 'Quiz'}</h1>
+            </div>
+            <div className="quiz-card card">
+              <p>{error || 'Generating and loading quiz questions...'}</p>
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   if (phase === 'results') {
     return (

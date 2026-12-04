@@ -24,18 +24,32 @@ export default function UploadSyllabus() {
   const [tab, setTab] = useState('upload'); // 'upload' | 'topic'
   const [file, setFile] = useState(null);
   const [topic, setTopic] = useState('');
+  const [knowledgeLevel, setKnowledgeLevel] = useState('');
+  const [goal, setGoal] = useState('');
   const [dragging, setDragging] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [genStage, setGenStage] = useState(0);
   const [error, setError] = useState('');
 
   const stages = [
-    'Connecting to test.ipynb response pipeline...',
+    'Parsing topic & syllabus content...',
     'Analyzing foundational and advanced milestones...',
     'Curating video lectures and articles...',
-    'Building section practice quiz...',
+    'Building flashcards and subtopic quizzes...',
     'Finalizing roadmap and tracking progress...',
   ];
+
+  const readFileAsBase64 = (f) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const base64 = result.includes(',') ? result.split(',')[1] : result;
+        resolve(base64);
+      };
+      reader.onerror = () => reject(new Error('Failed to read file.'));
+      reader.readAsDataURL(f);
+    });
 
   const handleDrop = (e) => {
     e.preventDefault();
@@ -75,8 +89,21 @@ export default function UploadSyllabus() {
     }, 1500);
 
     try {
-      const topicTitle = tab === 'topic' ? topic.trim() : file.name.replace(/\.(pdf|docx|txt)$/i, '');
-      const res = await API.post('/roadmaps/generate', { topic: topicTitle });
+      const topicTitle =
+        tab === 'topic' ? topic.trim() : file.name.replace(/\.(pdf|docx|txt)$/i, '');
+
+      const payload = {
+        topic: topicTitle,
+        knowledgeLevel: knowledgeLevel || undefined,
+        goal: goal.trim() || undefined,
+      };
+
+      if (tab === 'upload' && file) {
+        payload.fileName = file.name;
+        payload.fileContentBase64 = await readFileAsBase64(file);
+      }
+
+      const res = await API.post('/roadmaps/generate', payload);
 
       clearInterval(stageInterval);
 
@@ -106,19 +133,11 @@ export default function UploadSyllabus() {
     } catch (err) {
       clearInterval(stageInterval);
       console.error('Generation error:', err);
-      // Fallback: if server not accessible or network issue, fallback to mock so UX is preserved
-      const chosen = roadmaps[0];
-      const title = tab === 'topic' ? topic.trim() : file.name.replace(/\.(pdf|docx|txt)$/i, '');
-      dispatch({
-        type: 'ADD_SYLLABUS',
-        payload: {
-          id: chosen.id,
-          title,
-          uploadedAt: new Date().toISOString().split('T')[0],
-          progress: 0,
-        },
-      });
-      navigate(`/roadmap/${chosen.id}`);
+      setError(
+        err.response?.data?.message ||
+          err.message ||
+          'Failed to generate roadmap. Please ensure the backend and AI services are running.'
+      );
     } finally {
       setGenerating(false);
     }
@@ -248,6 +267,34 @@ export default function UploadSyllabus() {
                 <AlertCircle size={14} /> {error}
               </div>
             )}
+
+            <div className="upload-personalize" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginTop: '14px' }}>
+              <div className="form-group">
+                <label className="label" htmlFor="knowledge-level">Knowledge level (optional)</label>
+                <select
+                  id="knowledge-level"
+                  className="input"
+                  value={knowledgeLevel}
+                  onChange={e => setKnowledgeLevel(e.target.value)}
+                >
+                  <option value="">Auto-detect</option>
+                  <option value="Beginner">Beginner</option>
+                  <option value="Intermediate">Intermediate</option>
+                  <option value="Advanced">Advanced</option>
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="label" htmlFor="learning-goal">Learning goal (optional)</label>
+                <input
+                  id="learning-goal"
+                  type="text"
+                  className="input"
+                  placeholder="e.g. Exam prep, Job interview"
+                  value={goal}
+                  onChange={e => setGoal(e.target.value)}
+                />
+              </div>
+            </div>
 
             <button
               className="btn btn-primary btn-lg upload-cta"

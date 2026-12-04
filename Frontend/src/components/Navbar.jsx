@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { BookOpen, LayoutDashboard, Upload, User, LogOut, Menu, X, Zap } from 'lucide-react';
+import { LayoutDashboard, Upload, User, LogOut, Menu, X, Zap } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import './Navbar.css';
 

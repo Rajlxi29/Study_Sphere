@@ -38,6 +38,7 @@ const progressSchema = new mongoose.Schema(
     quizScores: [
       {
         quizId: String,
+        quizTitle: String,
         score: Number,
         correctCount: Number,
         totalQuestions: Number,

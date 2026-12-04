@@ -1,21 +1,16 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, Circle, Loader, Play, ExternalLink, BookOpen, Code, FileText, ChevronDown, ChevronUp, Brain } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Circle, Play, ExternalLink, BookOpen, Code, FileText, ChevronDown, ChevronUp, Brain } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import Navbar from '../components/Navbar';
 import Footer from '../components/Footer';
+import API from '../api/axios';
 import './TopicDetail.css';
 
 const resourceTypeConfig = {
   docs:    { icon: FileText, label: 'Docs',    color: 'var(--primary)' },
   article: { icon: BookOpen, label: 'Article', color: 'var(--gold)' },
   tool:    { icon: Code,     label: 'Tool',    color: 'var(--success)' },
-};
-
-const statusConfig = {
-  'completed':   { label: 'Completed',   icon: CheckCircle2, color: 'var(--success)', bg: 'var(--success-dim)' },
-  'in-progress': { label: 'In Progress', icon: Loader,       color: 'var(--primary)', bg: 'var(--primary-dim)' },
-  'not-started': { label: 'Not Started', icon: Circle,       color: 'var(--text-3)',  bg: 'var(--bg-2)'        },
 };
 
 function VideoCard({ video, isActive, onClick }) {
@@ -39,11 +34,20 @@ export default function TopicDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
   const { state, dispatch, trackTopicProgress } = useApp();
+  const [fetchedRoadmap, setFetchedRoadmap] = useState(null);
+  const [loading, setLoading] = useState(false);
 
-  // Dynamically resolve topic from generated roadmaps
+  const searchRoadmaps = React.useMemo(() => {
+    const list = [...(state.roadmaps || [])];
+    if (fetchedRoadmap && !list.some(r => r.slug === fetchedRoadmap.slug || r._id === fetchedRoadmap._id)) {
+      list.unshift(fetchedRoadmap);
+    }
+    return list;
+  }, [state.roadmaps, fetchedRoadmap]);
+
+  // Dynamically resolve topic from loaded or fetched roadmaps
   const topic = React.useMemo(() => {
-    // Search in all loaded roadmaps
-    for (const rm of state.roadmaps || []) {
+    for (const rm of searchRoadmaps) {
       for (const node of rm.nodes || []) {
         if (node.id === id) {
           const rawArticles = (node.subtopics || []).flatMap(s => s.articles || []);
@@ -77,6 +81,7 @@ export default function TopicDetail() {
               title: s.title,
               duration: '30m',
               status: state.topicProgress[s.id] || s.status || 'not-started',
+              description: s.definition || `Key concepts of ${s.title}`,
               keyTakeaway: s.definition || `Key concepts of ${s.title}`,
             })),
           };
@@ -98,12 +103,12 @@ export default function TopicDetail() {
               title: sub.title,
               description: sub.definition || `In-depth tutorial for ${sub.title}`,
               roadmapSlug: rm.slug || rm._id,
-              videos: sub.video ? [{
+              videos: sub.video && sub.video.youtubeId ? [{
                 id: sub.id,
                 title: sub.video.title || `${sub.title} Video`,
                 channel: sub.video.channel || 'Curated Lecture',
                 duration: sub.video.duration || '15:00',
-                youtubeId: sub.video.youtubeId || '0_J3G1uBvhA',
+                youtubeId: sub.video.youtubeId,
                 thumbnail: sub.video.thumbnail,
               }] : [],
               resources: resList,
@@ -113,6 +118,7 @@ export default function TopicDetail() {
                 title: it.title,
                 duration: '20m',
                 status: state.topicProgress[it.id] || it.status || 'not-started',
+                description: `Mastery point for ${it.title}`,
                 keyTakeaway: `Mastery point for ${it.title}`,
               })),
             };
@@ -121,25 +127,66 @@ export default function TopicDetail() {
       }
     }
 
-    return topicDetails['javascript'];
-  }, [id, state.roadmaps, state.topicProgress]);
+    return null;
+  }, [id, searchRoadmaps, state.topicProgress]);
 
+  useEffect(() => {
+    if (topic) return;
+    let active = true;
+    const loadTopicRoadmap = async () => {
+      setLoading(true);
+      try {
+        const res = await API.get(`/roadmaps/${encodeURIComponent(id)}`);
+        if (active && res.data) {
+          setFetchedRoadmap(res.data);
+          if (res.data.userProgress?.topicProgress) {
+            dispatch({ type: 'SET_TOPIC_PROGRESS', payload: res.data.userProgress.topicProgress });
+          }
+        }
+      } catch {
+        // Not found
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    loadTopicRoadmap();
+    return () => { active = false; };
+  }, [id, topic, dispatch]);
 
-  const [activeVideo, setActiveVideo] = useState(() => (topic.videos && topic.videos[0]) || null);
+  const [activeVideo, setActiveVideo] = useState(null);
   const [expandedSub, setExpandedSub] = useState(null);
-  const [completedSubs, setCompletedSubs] = useState(() => {
-    return new Set(
-      (topic.subtopics || [])
-        .filter(s => state.topicProgress[s.id] === 'completed' || s.status === 'completed')
-        .map(s => s.id)
-    );
-  });
+  const [completedSubs, setCompletedSubs] = useState(new Set());
 
-  React.useEffect(() => {
-    if (topic.videos && topic.videos.length > 0 && !activeVideo) {
-      setActiveVideo(topic.videos[0]);
-    }
-  }, [topic]);
+  useEffect(() => {
+    if (!topic) return;
+    setActiveVideo((topic.videos && topic.videos[0]) || null);
+    setCompletedSubs(
+      new Set(
+        (topic.subtopics || [])
+          .filter(s => state.topicProgress[s.id] === 'completed' || s.status === 'completed')
+          .map(s => s.id)
+      )
+    );
+  }, [topic?.id]);
+
+  if (!topic) {
+    return (
+      <div className="page-layout">
+        <Navbar />
+        <main className="topic-page animate-in">
+          <div className="container">
+            <button className="rm-back" onClick={() => navigate(-1)}>
+              <ArrowLeft size={15} /> Back to roadmap
+            </button>
+            <div className="card" style={{ padding: '2rem', marginTop: '1rem' }}>
+              {loading ? 'Loading topic details...' : 'Topic not found. Please return to your dashboard or roadmap.'}
+            </div>
+          </div>
+        </main>
+        <Footer />
+      </div>
+    );
+  }
 
   const progressPct = topic.subtopics && topic.subtopics.length > 0
     ? Math.round((completedSubs.size / topic.subtopics.length) * 100)
@@ -164,7 +211,7 @@ export default function TopicDetail() {
   };
 
 
-  const quizTargetId = topic.roadmapSlug || topic.roadmapId || (quizzes[topic.id] ? topic.id : (quizzes[id] ? id : id));
+  const quizTargetId = topic.id || id;
 
   return (
     <div className="page-layout">
@@ -213,9 +260,16 @@ export default function TopicDetail() {
                   </div>
                 </div>
               ) : (
-                <div className="tp-video-placeholder card" onClick={() => setActiveVideo(topic.videos[0])}>
+                <div
+                  className="tp-video-placeholder card"
+                  onClick={() => topic.videos?.length > 0 && setActiveVideo(topic.videos[0])}
+                >
                   <div className="tp-ph-icon"><Play size={32} fill="currentColor" /></div>
-                  <div className="tp-ph-text">Click a video below to start watching</div>
+                  <div className="tp-ph-text">
+                    {topic.videos?.length > 0
+                      ? 'Click a video below to start watching'
+                      : 'No video lectures found for this topic — focus on the curated articles below'}
+                  </div>
                 </div>
               )}
 
@@ -272,7 +326,7 @@ export default function TopicDetail() {
                 <span className="tp-pct-small">{completedSubs.size}/{topic.subtopics.length}</span>
               </div>
               <div className="tp-subtopics card">
-                {topic.subtopics.map((sub, i) => {
+                {topic.subtopics.map((sub) => {
                   const isDone = completedSubs.has(sub.id);
                   const isExpanded = expandedSub === sub.id;
                   return (
@@ -288,7 +342,7 @@ export default function TopicDetail() {
                       </div>
                       {isExpanded && (
                         <div className="tp-sub-body animate-in">
-                          <p className="tp-sub-desc">{sub.description}</p>
+                          <p className="tp-sub-desc">{sub.description || sub.keyTakeaway}</p>
                           <button
                             className={`btn btn-sm ${isDone ? 'btn-secondary' : 'btn-primary'} tp-mark-btn`}
                             onClick={() => toggleSubComplete(sub.id)}
